@@ -92,3 +92,19 @@ def add_step(session: Session, task: models.Task, step_no: int, action_type: str
     session.add(step)
     session.flush()
     return step
+
+
+def latest_attempt_steps(steps) -> list:
+    """The step rows of the highest attempt (output_data.attempt, default 1), ordered by step_no."""
+    rows = list(steps or [])
+    if not rows:
+        return []
+
+    def attempt_of(row) -> int:
+        try:
+            return int((getattr(row, "output_data", None) or {}).get("attempt") or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    latest = max(attempt_of(row) for row in rows)
+    return sorted((row for row in rows if attempt_of(row) == latest), key=lambda row: row.step_no)
