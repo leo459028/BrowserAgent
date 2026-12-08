@@ -23,9 +23,9 @@
 
 Autonomous browser agents possess immense potential for automating repetitive web workflows—such as inspecting partner portals, auditing SaaS dashboards, extracting regulated reports, and performing production smoke tests. However, deploying unconstrained AI agents in enterprise environments introduces critical risks: **prompt injection vulnerabilities, unauthorized high-risk actions, unmasked credential leakage, and silent execution failures**.
 
-**BrowserAgent (v1.5.0)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
+**BrowserAgent (v1.5.1)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
 
-Every browser action is governed, audited, observable, and instantly interruptible by human operators. Since v1.5.0 the worker executes every task through the `browser_guard` core (`GovernedSession`): the same allowlist, DLP, control channel, self-healing and Session Vault code paths run in the platform and in the standalone library.
+Every browser action is governed, audited, observable, and instantly interruptible by human operators. Since v1.5.0 the worker executes every task through the `browser_guard` core (`GovernedSession`): the same allowlist, DLP, control channel, self-healing and Session Vault code paths run in the platform and in the standalone library. v1.5.1 hardens it: tasks of a crashed worker are recovered, a run that lost its task cannot overwrite it, the live stream is ticket-authenticated, and single actions (a payment click, a form submit) can require an operator's approval.
 
 ---
 
@@ -51,6 +51,8 @@ High-risk operations and complex validation barriers (such as CAPTCHAs, 2FA chal
 
 Commands travel through a Redis control channel (`ba:control:{task_id}`) to the worker's `GovernedSession`, so API and worker may run in different containers. If Redis is unreachable, the control routes answer `503 control channel unavailable`. A pause that is not resumed within `REMOTE_TAKEOVER_TIMEOUT_SECONDS` aborts the task.
 
+Since v1.5.1 the live-stream socket requires a single-use ticket (`POST /v1/tasks/{id}/live-stream/ticket`, 30 s) and an allowed `Origin`; a refused socket closes with `4401`. A plan step marked `"require_approval": true` stops before its action until an approver presses **Approve Action** or **Deny Action** in the **Action Approval** panel (`GET/POST /v1/tasks/{id}/action-approval[/{request_id}]`); the decision binds to the `request_id` shown, and no decision within `ACTION_APPROVAL_TIMEOUT_SECONDS` fails the task.
+
 ### 2. Zero-Trust Dynamic Data Loss Prevention (DLP)
 Prevents sensitive enterprise data from leaking into execution artifacts, screenshots, logs, or external models:
 - **Pixel-Level Blurring**: A context-level init script injects CSS blur masks (`filter: blur(8px)`) on password fields and `DEFAULT_MASK_SELECTORS` before first paint, so screenshots, video and live frames never show them.
@@ -71,7 +73,10 @@ Natively supports concurrent execution across **Chromium**, **Firefox**, and **W
 Websites change dynamically. Rather than calling external, unconstrained, high-latency vision LLMs that could introduce unpredictability, BrowserAgent implements a local multi-tier heuristic cascade (semantic roles, text content, and DOM structural similarity) to recover broken selectors deterministically and safely. The acceptance threshold is `SELF_HEALING_THRESHOLD` (default `0.65`).
 
 ### 6. Caller-Supplied Plans
-`POST /v1/tasks` accepts `metadata.plan`, a list of steps (`goto`, `click`, `fill`, `press`, `wait`, `extract_text`, `screenshot`). The plan is validated at submission (`422` with every error), every `goto` URL must pass the allowlist, and the worker executes it step by step with no planner fallback. Plans are stored in plaintext: never put credentials in a plan.
+`POST /v1/tasks` accepts `metadata.plan`, a list of steps (`goto`, `click`, `fill`, `press`, `wait`, `extract_text`, `screenshot`, and since v1.5.1 `select` and `wait_for` with optional `timeout_ms`; any step may set `require_approval`, and a `fill` / `select` may set `secret` to keep its value out of events, audits and the approval panel). The plan is validated at submission (`422` with every error), every `goto` URL must pass the allowlist, and the worker executes it step by step with no planner fallback. Plans are stored in plaintext: never put credentials in a plan.
+
+### 7. Self-Recovering Worker Fleet (v1.5.1)
+A worker that dies mid-task no longer strands it. Once the task lock expires, the stuck-task reaper (run by idle workers, or on demand with **Recover Stuck Tasks** / `POST /v1/ops/tasks/recover-stuck`) returns the task to `queued` (`task.recovered`), up to `MAX_TASK_RETRIES` times before the DLQ. Every run carries a `run_id` fencing token: a run that lost its lock is aborted and its writes are discarded (`task.stale_run_discarded`).
 
 ---
 
@@ -136,9 +141,10 @@ The **Operations Center** consolidates all governance, safety, and telemetry wor
 - **Cross-Browser Matrix Comparison**: Compare execution times, verdicts, and screenshots across Chromium, Firefox, and WebKit.
 - **Production Readiness & Health**: Real-time status checks for DB, Kafka, Redis, S3/MinIO, Worker identities, and OIDC auth modes.
 - **Production Alerting Center**: 7 real-time rule evaluations with non-blocking asynchronous Webhook dispatch (Slack/Discord).
-- **Execution Video & Step Replay**: WebM full-session video player with step-level DOM diffs, execution timing, and screenshot thumbnails.
+- **Execution Video & Step Replay**: WebM full-session video player with step-level DOM diffs, execution timing, screenshot thumbnails and (v1.5.1) the `Approval:` line of approved or denied steps.
+- **Action Approval** (v1.5.1): the action waiting for approval with its real target, redacted value, URL and countdown; **Approve Action** / **Deny Action** with an optional note.
 - **Distributed Trace Inspector**: Cross-process span hierarchy visualization with W3C `traceparent` context propagation.
-- **Dead Letter Queue (DLQ) & Quarantine**: Replay failed tasks individually or in bulk, and isolate toxic payloads into quarantine.
+- **Dead Letter Queue (DLQ) & Quarantine**: Replay failed tasks individually or in bulk, isolate toxic payloads into quarantine, and (v1.5.1) **Recover Stuck Tasks**.
 
 ---
 
@@ -301,9 +307,14 @@ asyncio.run(main())
 
 `gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and every later event carries `action_level_governed: false`, while the context-level guards keep applying to browser navigations (not to `page.request` API calls or WebSockets). See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
 
-> **Status (v1.5.0):** Phase 1 (the standalone core) and Phase 2 (the platform worker runs on `browser_guard`) are delivered.
+> **Status (v1.5.1):** Phase 1 (the standalone core) and Phase 2 (the platform worker runs on `browser_guard`) are delivered; v1.5.1 hardens the platform.
 
 ---
+
+## Breaking Changes in v1.5.1
+
+- **The live-stream WebSocket requires a ticket.** Fetch one with `POST /v1/tasks/{id}/live-stream/ticket` and open `WS /v1/tasks/{id}/live-stream?ticket=<ticket>`; without it the socket is closed with `4401`. Behind a proxy that rewrites `Host`, set `LIVE_STREAM_ALLOWED_ORIGINS` to the public origin. The Operations Center does this automatically.
+- **`GET /v1/ops/dlp/status`** no longer returns `masked_elements_count` and `redacted_strings_count` (nothing drove them); it returns `masked_tasks_count`.
 
 ## Breaking Changes in v1.5.0
 
@@ -316,7 +327,7 @@ asyncio.run(main())
 
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **59 modules and 336 tests** (including 14 `browser_guard` core modules with 126 tests under `tests/core/` and 15 platform-on-core modules with 107 tests under `tests/platform/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering, the governed session core and the worker running on it:
+BrowserAgent includes a comprehensive automated test suite consisting of **73 modules and 500 tests** (collected; including 14 `browser_guard` core modules with 128 tests under `tests/core/` and 29 platform-on-core modules with 269 tests under `tests/platform/`; 27 Redis tests need `TEST_REDIS_URL` and 4 Vault tests need `TEST_VAULT_ADDR` / `TEST_VAULT_TOKEN`, otherwise they skip) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering, the governed session core and the worker running on it:
 
 ```bash
 # Execute full test suite
@@ -325,7 +336,7 @@ pytest -q
 # Core library tests only (real Chromium, Firefox and WebKit against a local site)
 pytest tests/core -q
 
-# Platform-on-core tests (SQLite; Redis cases need TEST_REDIS_URL)
+# Platform-on-core tests (SQLite; Redis cases need TEST_REDIS_URL, the Vault case a Vault dev server)
 pytest tests/platform -q
 
 # Run Python compilation verification
@@ -372,7 +383,7 @@ For automated GitOps deployment, an ArgoCD application manifest is provided at `
 | **[DOCS/DEVELOPMENT.md](DOCS/DEVELOPMENT.md)** | Local development environment setup, mock backends, and debugging guide |
 | **[DOCS/manual_test.md](DOCS/manual_test.md)** | Step-by-step UI manual testing guide, checklist, and verification scripts |
 | **[DOCS/TEST_REPORT.md](DOCS/TEST_REPORT.md)** | Verified test execution logs, coverage metrics, and platform readiness |
-| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.0) and future candidate roadmap |
+| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.1) and future candidate roadmap |
 
 ---
 

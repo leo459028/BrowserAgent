@@ -100,6 +100,10 @@ class TaskInteractRequest(BaseModel):
 class TaskPauseRequest(BaseModel):
     reason: str = "Operator paused for HITL"
 
+class ActionApprovalDecision(BaseModel):
+    approved: bool
+    reason: str = ""
+
 class MatrixTaskCreateRequest(BaseModel):
     title: str
     instructions: str

@@ -22,7 +22,7 @@ def test_run_task_with_retries_retries_until_success(monkeypatch):
     task_id = uuid.uuid4()
     attempts = []
 
-    def fake_run_task(received_task_id, mark_failed_on_error, attempt=1):
+    def fake_run_task(received_task_id, mark_failed_on_error, attempt=1, lock_lost=None):
         attempts.append((received_task_id, mark_failed_on_error))
         if len(attempts) < 3:
             raise RuntimeError("temporary failure")
@@ -47,7 +47,7 @@ def test_run_task_with_retries_marks_failed_after_final_attempt(monkeypatch):
     attempts = []
     failed = []
 
-    def fake_run_task(received_task_id, mark_failed_on_error, attempt=1):
+    def fake_run_task(received_task_id, mark_failed_on_error, attempt=1, lock_lost=None):
         attempts.append((received_task_id, mark_failed_on_error))
         raise RuntimeError("permanent failure")
 

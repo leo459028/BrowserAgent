@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from .. import models
 from ..audit import write_audit
 from ..orchestrator import Orchestrator
+from ..planner import PlanValidationError
 from ..reliability import get_reliability_store
 
 
@@ -167,14 +168,32 @@ def evaluate_scheduled_tasks(session: Session, bus, settings, current_time: date
             payload.setdefault("risk_level", "low")
             payload.setdefault("priority", 1)
 
-            created_task = orch.create_task(
-                tenant_id=sched.tenant_id,
-                created_by=sched.created_by,
-                payload=payload,
-                correlation_id=correlation_id,
-                actor_label="scheduler",
-                actor_payload={"source": "scheduled_task", "scheduled_task_id": str(sched.id)},
-            )
+            try:
+                created_task = orch.create_task(
+                    tenant_id=sched.tenant_id,
+                    created_by=sched.created_by,
+                    payload=payload,
+                    correlation_id=correlation_id,
+                    actor_label="scheduler",
+                    actor_payload={"source": "scheduled_task", "scheduled_task_id": str(sched.id)},
+                )
+            except PlanValidationError as exc:
+                # The stored plan no longer validates (e.g. TASK_TIMEOUT_SECONDS was lowered). The plan is
+                # checked before anything is written, so skip this schedule and keep the rest of the batch.
+                write_audit(
+                    session,
+                    sched.tenant_id,
+                    "scheduler",
+                    "scheduled_task.skipped",
+                    "scheduled_task",
+                    str(sched.id),
+                    {"scheduled_task_name": sched.name, "reason": "invalid_plan", "errors": exc.errors},
+                )
+                sched.last_run_at = now
+                sched.next_run_at = compute_next_run(sched.cron_expression, from_dt=now)
+                session.add(sched)
+                skipped_tasks.append(str(sched.id))
+                continue
             created_task.scheduled_task_id = sched.id
             session.add(created_task)
 

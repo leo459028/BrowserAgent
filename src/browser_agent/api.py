@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, We
 from fastapi import Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -21,6 +21,7 @@ from .config import get_settings
 from .db import get_session_factory
 from . import models
 from .auth import (
+    LOCAL_DEV_TENANT_ID,
     ActorContext,
     create_access_token,
     local_dev_actor_for_role,
@@ -31,13 +32,16 @@ from .auth import (
     exchange_oidc_code_for_token,
 )
 from .crypto.kms import get_kms_provider, decrypt_session_vault_payload
+from .execution.approval import get_approval_broker
 from .execution.control import ControlUnavailable, get_control_channel
 from .execution.live import get_live_hub
+from .execution.tickets import get_ticket_store, origin_allowed
 from browser_guard import ControlCommand
 from .services.dlp import get_dlp_service
 from .services.federation import get_federation_manager
 
 from .schemas import (
+    ActionApprovalDecision,
     AlertTestDispatchRequest,
     DlqBulkReplayRequest,
     DlqQuarantineRequest,
@@ -434,7 +438,8 @@ def _validate_template_plan(task_template: dict | None) -> None:
     metadata = (task_template or {}).get("metadata") or {}
     if isinstance(metadata, dict) and "plan" in metadata:
         try:
-            validate_caller_plan(metadata["plan"])
+            validate_caller_plan(metadata["plan"],
+                                 max_timeout_ms=int(get_settings().task_timeout_seconds) * 1000)
         except PlanValidationError as exc:
             raise _invalid_plan(exc)
 
@@ -604,6 +609,26 @@ def bulk_replay_dlq_tasks(
     return {"replayed": replayed, "skipped": skipped}
 
 
+@router.post("/v1/ops/tasks/recover-stuck")
+def recover_stuck_tasks_route(
+    actor: ActorContext = Depends(require_roles("operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """Run one stuck-task reaper sweep now, limited to the caller's tenant (v1.5.1)."""
+    from .orchestrator import publish_queued_task
+    from .services.recovery import recover_stuck_tasks
+
+    settings = get_settings()
+    bus = get_bus(settings.kafka_bootstrap_servers)
+    return recover_stuck_tasks(
+        session,
+        lambda task: publish_queued_task(bus, task, settings, actor=actor.email, note="manual stuck-task recovery"),
+        settings,
+        tenant_id=actor.tenant_id,
+        actor=actor.email,
+    )
+
+
 @router.post("/v1/dlq/tasks/{task_id}/quarantine")
 def quarantine_dlq_task(
     task_id: str,
@@ -764,6 +789,7 @@ def get_task_replay(
             "screenshot_artifact_id": art_id,
             "screenshot_url": f"/v1/artifacts/{art_id}/content" if art_id else None,
             "dom_summary": out.get("dom_summary"),
+            "approval": out.get("approval"),
             "error_message": step.error_message,
         })
     eval_summary = None
@@ -928,6 +954,9 @@ def apply_dlq_replay(session: Session, task, actor: ActorContext, note: str) -> 
     replay["last_replayed_by"] = actor.email
     replay["note"] = note
     dlq["status"] = "replayed"
+    # A replay starts a fresh recovery budget: a stale count would DLQ the task on its next worker loss.
+    reliability.pop("recovered_count", None)
+    reliability.pop("recovery_pending", None)
     reliability["dlq"] = dlq
     reliability["replay"] = replay
     task.metadata_ = {**metadata, "reliability": reliability}
@@ -1537,12 +1566,25 @@ def get_queues_status(actor: ActorContext = Depends(require_roles("operator", "a
 
 # --- V1.3 即時畫面廣播 (Live Stream) 與中斷 (Abort) 端點 ---
 
+def _tenant_task(session: Session, task_id: str, actor: ActorContext) -> models.Task:
+    """The task if it is in the actor's tenant, else 404 (an unknown or malformed id included)."""
+    try:
+        task = session.get(models.Task, uuid.UUID(task_id))
+    except ValueError:
+        task = None
+    if not task or task.tenant_id != actor.tenant_id:
+        raise HTTPException(status_code=404, detail="task not found")
+    return task
+
+
 @router.get("/v1/tasks/{task_id}/live-frame")
 def get_task_live_frame(
     task_id: str,
     actor: ActorContext = Depends(require_roles("creator", "approver", "operator", "admin")),
+    session: Session = Depends(get_session),
 ):
     """取得執行中任務的最新單一畫面幀（供輪詢或降級檢視）"""
+    _tenant_task(session, task_id, actor)
     try:
         frame = get_live_hub(get_settings()).latest_frame(task_id)
     except ControlUnavailable:
@@ -1577,6 +1619,17 @@ def abort_task_execution(
     reason = f"Aborted by {actor.email}"
     _send_control(task_id, ControlCommand("abort", {"reason": reason}, operator=actor.email),
                   {"type": "aborted", "reason": reason})
+    # The session holds its lock while it waits for an action approval, so the abort command
+    # would only apply after the decision: resolve a pending approval as denied ("aborted").
+    try:
+        broker = get_approval_broker(get_settings())
+        pending = broker.get_pending(str(task.id))
+        if pending:
+            broker.decide(str(task.id), str(pending.get("request_id")),
+                          # "aborted": True is the reserved marker the decision route never sets.
+                          {"approved": False, "approver": actor.email, "reason": "aborted", "aborted": True})
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
 
     write_audit(
         session,
@@ -1591,11 +1644,137 @@ def abort_task_execution(
     return {"aborted": True, "task_id": task_id, "message": "Abort signal dispatched to worker"}
 
 
-@router.websocket("/v1/tasks/{task_id}/live-stream")
-async def task_live_stream(websocket: WebSocket, task_id: str):
-    """WebSocket 雙向/低延遲畫面幀廣播端點"""
+@router.get("/v1/tasks/{task_id}/action-approval")
+def get_action_approval(
+    task_id: str,
+    actor: ActorContext = Depends(require_roles("approver", "operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """The action waiting for approval in this task's session (a redacted record), if any."""
+    task = _tenant_task(session, task_id, actor)
+    try:
+        record = get_approval_broker(get_settings()).get_pending(str(task.id))
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
+    if not record:
+        return {"pending": False}
+    return {**record, "pending": True}
+
+
+@router.post("/v1/tasks/{task_id}/action-approval/{request_id}")
+def decide_action_approval(
+    task_id: str,
+    request_id: str,
+    req: ActionApprovalDecision,
+    actor: ActorContext = Depends(require_roles("approver", "admin")),
+    session: Session = Depends(get_session),
+):
+    """Approve or deny the pending action; the decision binds to the displayed request_id."""
+    task = _tenant_task(session, task_id, actor)
+    canonical = str(task.id)
+    outcome = {"approved": bool(req.approved), "approver": actor.email, "reason": req.reason}
+    try:
+        resolved = get_approval_broker(get_settings()).decide(canonical, request_id, outcome)
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
+    if not resolved:
+        raise HTTPException(status_code=409, detail="no pending approval for this request")
+    write_audit(session, actor.tenant_id, actor.email,
+                "task.action_approved" if req.approved else "task.action_denied", "task", canonical,
+                {"request_id": request_id, "reason": req.reason})
+    session.commit()
+    return {"resolved": True, "task_id": canonical, "request_id": request_id, "approved": bool(req.approved)}
+
+
+@router.post("/v1/tasks/{task_id}/live-stream/ticket")
+def issue_live_stream_ticket(
+    task_id: str,
+    actor: ActorContext = Depends(require_roles("creator", "approver", "operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """Single-use, short-lived ticket that authenticates one live-stream WebSocket (never logged)."""
+    task = _tenant_task(session, task_id, actor)
+    settings = get_settings()
+    ttl = int(settings.live_stream_ticket_ttl_seconds)
+    try:
+        ticket = get_ticket_store(settings).issue(str(task.id), str(actor.tenant_id), actor.email, ttl)
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
+    return {"ticket": ticket, "expires_in": ttl}
+
+
+def _canonical_task_id(value) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        return str(value)
+
+
+async def _refuse_live_stream(websocket: WebSocket, session: Session, task_id: str, reason: str,
+                              grant: dict | None = None, origin: str | None = None) -> None:
+    """Audit the refusal, then accept and close with 4401 without sending any data.
+
+    Closing after accept() lets the page tell a refusal from a network fault (a handshake
+    rejection reaches the browser as a plain error). The ticket value is never logged or audited.
+    """
+    tenant_id = LOCAL_DEV_TENANT_ID
+    actor_email = None
+    if grant:
+        try:
+            tenant_id = uuid.UUID(str(grant.get("tenant_id")))
+        except ValueError:
+            pass
+        actor_email = grant.get("email")
+    payload = {"reason": reason}
+    if origin is not None:
+        payload["origin"] = origin
+    try:
+        write_audit(session, tenant_id, actor_email, "task.live_stream_denied", "task", task_id, payload)
+        session.commit()
+    except Exception as exc:  # noqa: BLE001 - the refusal must happen even if the audit cannot be written
+        logger.warning("live stream denial for task %s not audited: %s", task_id, type(exc).__name__)
+        try:
+            session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
     await websocket.accept()
-    stream = get_live_hub(get_settings()).subscribe(task_id)
+    await websocket.close(code=4401)
+
+
+@router.websocket("/v1/tasks/{task_id}/live-stream")
+async def task_live_stream(websocket: WebSocket, task_id: str, session: Session = Depends(get_session)):
+    """WebSocket 雙向/低延遲畫面幀廣播端點 (requires a ticket from POST .../live-stream/ticket)."""
+    settings = get_settings()
+    origin = websocket.headers.get("origin")
+    ticket = websocket.query_params.get("ticket")
+    if not origin_allowed(origin, websocket.headers.get("host"), settings.live_stream_allowed_origins):
+        grant = None
+        if ticket:
+            try:  # burn it: a ticket presented from a foreign origin is not used again
+                grant = get_ticket_store(settings).consume(ticket)
+            except ControlUnavailable:
+                pass
+        await _refuse_live_stream(websocket, session, task_id, "origin", grant, origin=origin)
+        return
+    if not ticket:
+        await _refuse_live_stream(websocket, session, task_id, "ticket_missing")
+        return
+    try:
+        grant = get_ticket_store(settings).consume(ticket)
+    except ControlUnavailable as exc:
+        logger.warning("Live stream for task %s unavailable: %s", task_id, exc)
+        await websocket.accept()
+        await websocket.close(code=1011)
+        return
+    if grant is None:
+        await _refuse_live_stream(websocket, session, task_id, "ticket_invalid")
+        return
+    if _canonical_task_id(grant.get("task_id")) != _canonical_task_id(task_id):
+        await _refuse_live_stream(websocket, session, task_id, "ticket_task_mismatch", grant)
+        return
+
+    await websocket.accept()
+    stream = get_live_hub(settings).subscribe(task_id)
 
     async def pump() -> None:
         async for payload in stream:
@@ -1819,10 +1998,18 @@ def get_matrix_tasks_summary(
 # --- V1.4 Zero-Trust DLP 與 Multi-Cluster Federation 端點 ---
 
 @router.get("/v1/ops/dlp/status")
-def get_dlp_status_endpoint(actor: ActorContext = Depends(require_roles("operator", "admin"))):
-    """查詢 Zero-Trust DLP 動態情境防護引擎狀態"""
-    dlp = get_dlp_service()
-    return dlp.get_status()
+def get_dlp_status_endpoint(
+    actor: ActorContext = Depends(require_roles("operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """查詢 Zero-Trust DLP 動態情境防護引擎狀態；masked_tasks_count 取自資料庫（租戶範圍）"""
+    masked = session.execute(
+        select(func.count()).select_from(models.Task)
+        .where(models.Task.tenant_id == actor.tenant_id, models.Task.dlp_masked.is_(True))
+    ).scalar_one()
+    status = get_dlp_service().get_status()
+    status["masked_tasks_count"] = int(masked)
+    return status
 
 
 @router.get("/v1/ops/federation/nodes")

@@ -1,11 +1,12 @@
 from functools import lru_cache
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "browser-agent"
-    app_version: str = "1.5.0"
+    app_version: str = "1.5.1"
     app_env: str = "local"
     app_log_level: str = "INFO"
     app_secret_key: str = "change-me"
@@ -52,8 +53,14 @@ class Settings(BaseSettings):
 
     # V1.3 即時廣播與自癒引擎
     live_broadcast_enabled: bool = True
+    # v1.5.1 live-stream WebSocket tickets (execution/tickets.py)
+    live_stream_ticket_ttl_seconds: int = Field(default=30, gt=0)
+    live_stream_allowed_origins: str = ""  # comma list; empty = the request's own Host
     self_healing_enabled: bool = True
     self_healing_threshold: float = 0.65
+    # v1.5.1 action-level approval (execution/approval.py): what a healed target needs
+    self_healing_on_heal: str = "allow"  # "allow" | "require_approval" | "deny"
+    action_approval_timeout_seconds: int = Field(default=300, gt=0)
 
     # V1.4 雙向即時遠端接管 (HITL)
     remote_takeover_enabled: bool = True
@@ -80,6 +87,10 @@ class Settings(BaseSettings):
     task_lock_ttl_seconds: int = 300
     worker_max_poll_interval_seconds: int = 1800
     max_task_retries: int = 2
+    # v1.5.1 stuck-task reaper (services/recovery.py)
+    stuck_task_grace_seconds: int = 60
+    stuck_queued_seconds: int = 900
+    stuck_task_sweep_interval_seconds: int = 30
     task_timeout_seconds: int = 120
     browser_headless: bool = True
     worker_service_id: str = "worker-local"
@@ -104,6 +115,14 @@ class Settings(BaseSettings):
 
     worker_record_video_default: bool = True
     scheduler_enabled: bool = True
+
+    @field_validator("self_healing_on_heal")
+    @classmethod
+    def _validate_on_heal(cls, value: str) -> str:
+        normalised = str(value).strip().lower()
+        if normalised not in ("allow", "require_approval", "deny"):
+            raise ValueError("SELF_HEALING_ON_HEAL must be allow, require_approval or deny")
+        return normalised
 
     @property
     def allowlist_domain_set(self) -> set[str]:

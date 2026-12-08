@@ -11,6 +11,7 @@ from browser_guard import SessionEvent
 from .. import models
 from ..audit import write_audit
 from ..tracing import Span, generate_span_id, get_trace_buffer
+from .fencing import RunSuperseded, owns_run
 from .steps import StepTracker
 
 __all__ = ["SqlAlchemyEventSink"]
@@ -52,8 +53,10 @@ class SqlAlchemyEventSink:
         step_ids: dict[int, uuid.UUID],
         backend: str,
         trace_context: dict | None = None,
+        run_id: str | None = None,
     ) -> None:
         self._session = session_factory()
+        self.run_id = run_id
         self.task_id = task_id
         self.tenant_id = tenant_id
         self.actor = actor
@@ -117,6 +120,10 @@ class SqlAlchemyEventSink:
     # ----------------------------------------------------------------- port
 
     async def emit(self, event: SessionEvent) -> None:
+        # The row lock lasts until this event's commit, so the event's rows are fenced by the check.
+        if self.run_id is not None and not owns_run(self._session, self.task_id, self.run_id, for_update=True):
+            self._session.rollback()
+            raise RunSuperseded(f"task {self.task_id}: run {self.run_id} no longer owns the task")
         payload = event.payload or {}
         request_id = self._request_id(event)
         bound = self.tracker.step_for(request_id)
@@ -161,6 +168,10 @@ class SqlAlchemyEventSink:
         elif kind == "navigation.blocked" and bound:
             self.last_error = {"type": "NavigationBlocked", "message": f"navigation blocked: {payload.get('url')}",
                                "step_no": bound[0]}
+        elif kind == "approval.resolved" and not payload.get("approved"):
+            # The core emits no action.failed for a denial or a timeout.
+            self.last_error = {"type": "ApprovalTimeout" if payload.get("timed_out") else "ApprovalDenied",
+                               "message": payload.get("reason"), "step_no": bound[0] if bound else None}
 
         if not bound:
             return
@@ -202,6 +213,17 @@ class SqlAlchemyEventSink:
             row.status = "failed"
             row.error_message = payload.get("reason") or payload.get("url")
             row.completed_at = _now()
+        elif kind == "approval.requested":
+            self._update_output(row, {"approval": {"status": "pending"}})
+        elif kind == "approval.resolved":
+            approved = bool(payload.get("approved"))
+            status = "approved" if approved else ("timed_out" if payload.get("timed_out") else "denied")
+            self._update_output(row, {"approval": {"status": status, "approver": payload.get("approver"),
+                                                   "reason": payload.get("reason")}})
+            if not approved:
+                row.status = "failed"
+                row.error_message = payload.get("reason")
+                row.completed_at = _now()
 
     def _artifact_written(self, event: SessionEvent, payload: dict) -> None:
         artifact_type = payload.get("artifact_type") or "unknown"

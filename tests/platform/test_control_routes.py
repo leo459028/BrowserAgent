@@ -67,6 +67,11 @@ def memory_hub(monkeypatch):
     return hub
 
 
+def stream_url(client, task_id):
+    ticket = client.post(f"/v1/tasks/{task_id}/live-stream/ticket", headers=headers()).json()["ticket"]
+    return f"/v1/tasks/{task_id}/live-stream?ticket={ticket}"
+
+
 def drain(channel, task_id):
     return asyncio.run(channel.receive(str(task_id), 0))
 
@@ -96,7 +101,7 @@ def test_live_frame_returns_the_hub_frame(client, memory_hub, task):
 
 def test_websocket_receives_frames_and_closes_on_aborted(client, memory_channel, memory_hub, task):
     asyncio.run(memory_hub.publish(str(task.id), JPEG, {"url": "http://x", "paused": False, "request_id": None}))
-    with client.websocket_connect(f"/v1/tasks/{task.id}/live-stream") as ws:
+    with client.websocket_connect(stream_url(client, task.id)) as ws:
         assert ws.receive_json()["type"] == "frame"
         assert client.post(f"/v1/tasks/{task.id}/abort", headers=headers()).status_code == 200
         assert ws.receive_json()["type"] == "aborted"
@@ -137,7 +142,7 @@ def test_control_routes_return_503_when_the_channel_is_down(client, monkeypatch,
 
 def test_websocket_closes_when_the_hub_is_down(client, monkeypatch, task):  # Review Focus 5
     monkeypatch.setattr(api, "get_live_hub", lambda settings=None: DownHub())
-    with client.websocket_connect(f"/v1/tasks/{task.id}/live-stream") as ws:
+    with client.websocket_connect(stream_url(client, task.id)) as ws:
         with pytest.raises(WebSocketDisconnect) as exc:
             ws.receive_json()
     assert exc.value.code == 1011

@@ -328,6 +328,7 @@
             <button id="idempotency-smoke" class="secondary">Idempotency smoke</button>
             <button id="refresh-dlq" class="secondary">Refresh DLQ</button>
             <button id="bulk-replay-dlq" class="secondary">Bulk DLQ replay</button>
+            <button id="recover-stuck-tasks" class="secondary">Recover Stuck Tasks</button>
           </div>
           <div class="kv" style="margin-top:12px">
             <div class="label">Store</div><div id="reliability-store" class="value">-</div>
@@ -361,8 +362,7 @@
           </div>
           <div class="kv">
             <div class="label">DLP Engine</div><div><span id="dlp-status" class="status pass">Active</span></div>
-            <div class="label">Masked Elements</div><div id="dlp-masked-count" class="value">0</div>
-            <div class="label">Redacted Strings</div><div id="dlp-redacted-count" class="value">0</div>
+            <div class="label">Masked tasks</div><div id="dlp-masked-count" class="value">0</div>
             <div class="label">Active Rules</div><div id="dlp-rules" class="value" style="font-size:12px;">password, bearer_token, api_key, credit_card, ssn</div>
           </div>
         </section>
@@ -470,6 +470,7 @@
                   <div class="label">Span ID</div><div id="step-viewer-span" class="value" style="font-family:monospace;">-</div>
                   <div class="label">DOM Summary</div><div id="step-viewer-dom" class="value" style="font-size:12px;">-</div>
                   <div class="label">Self-Healing</div><div id="step-viewer-healing" class="value">-</div>
+                  <div class="label">Approval</div><div id="step-viewer-approval" class="value">-</div>
                 </div>
               </div>
               <div>
@@ -492,6 +493,26 @@
                 <button id="btn-pause-takeover" class="secondary" style="min-height:28px; font-size:12px; padding:0 8px;" disabled>Pause & Take Over (HITL)</button>
                 <button id="btn-resume-takeover" style="min-height:28px; font-size:12px; padding:0 8px; background:var(--ok); border-color:var(--ok);" disabled>Resume Automation</button>
                 <button id="btn-abort-task" class="danger" style="min-height:28px; font-size:12px; padding:0 10px;" disabled>Abort</button>
+              </div>
+            </div>
+            <div id="action-approval-panel" style="border:1px solid var(--line); border-radius:4px; padding:8px; background:#fff; margin-bottom:8px; font-size:12px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+                <span style="font-weight:700;">Action Approval</span>
+                <span id="action-approval-countdown" class="muted">-</span>
+              </div>
+              <div id="action-approval-state" class="muted">No action is waiting for approval.</div>
+              <div class="kv" style="margin:4px 0;">
+                <div class="label">Kind</div><div id="action-approval-kind" class="value">-</div>
+                <div class="label">Target</div><div id="action-approval-target" class="value" style="font-family:monospace;">-</div>
+                <div class="label">Value</div><div id="action-approval-value" class="value">-</div>
+                <div class="label">URL</div><div id="action-approval-url" class="value">-</div>
+                <div class="label">Reason</div><div id="action-approval-reason" class="value">-</div>
+              </div>
+              <div id="action-approval-message" class="error-text"></div>
+              <div style="display:flex; gap:6px; align-items:center; margin-top:4px;">
+                <input id="action-approval-note" placeholder="Optional note for the decision..." style="min-height:28px; font-size:12px; min-width:180px; padding:0 8px;" />
+                <button id="btn-approve-action" style="min-height:28px; font-size:12px; padding:0 8px; background:var(--ok); border-color:var(--ok);" disabled>Approve Action</button>
+                <button id="btn-deny-action" class="danger" style="min-height:28px; font-size:12px; padding:0 8px;" disabled>Deny Action</button>
               </div>
             </div>
             <div id="live-screen-container" style="position:relative; min-height:180px; display:flex; align-items:center; justify-content:center; background:#000; border-radius:4px; overflow:hidden;">
@@ -1007,9 +1028,10 @@
       $("approve").disabled = !isPending;
       $("approve").title = isPending ? "Click to approve this task" : `Cannot approve: task is already ${task.status}`;
 
+      refreshActionApproval(task.id);
       const isExecuting = task.status === "executing";
       if (isExecuting) {
-        startLiveStream(task.id);
+        startLiveStream(task.id);  // async: fetches a ticket, then opens the socket
       } else {
         stopLiveStream();
         const pill = $("live-status-pill");
@@ -1048,6 +1070,26 @@
           input_schema: {"type": "object"},
           output_schema: {"type": "object"},
           policy_tags: ["browser", "artifact"],
+        },
+        {
+          name: "browser.select",
+          version: "1.0.0",
+          description: "Built-in browser select action for v1.0 Operations Center testing.",
+          skill_type: "browser_action",
+          entrypoint: "browser.select",
+          input_schema: {"type": "object", "required": ["target", "value"]},
+          output_schema: {"type": "object"},
+          policy_tags: ["browser", "interaction"],
+        },
+        {
+          name: "browser.wait_for",
+          version: "1.0.0",
+          description: "Built-in browser wait_for action for v1.0 Operations Center testing.",
+          skill_type: "browser_action",
+          entrypoint: "browser.wait_for",
+          input_schema: {"type": "object", "required": ["target"]},
+          output_schema: {"type": "object"},
+          policy_tags: ["browser", "synchronization"],
         },
       ];
       const btn = $("register-skills");
@@ -1184,6 +1226,16 @@
       }
     }
 
+    async function recoverStuckTasks() {
+      try {
+        const result = await getJson("/v1/ops/tasks/recover-stuck", {method: "POST"}, "operator");
+        $("idempotency-result").textContent = `Recovered: ${result.requeued.length} requeued, ${result.dead_lettered.length} dead-lettered, ${result.republished.length} republished`;
+        await refreshDlq();
+      } catch (error) {
+        $("idempotency-result").textContent = error.message;
+      }
+    }
+
     function renderAudit(entries) {
       if (!entries.length) {
         $("audit").innerHTML = '<span class="muted">No audit events yet.</span>';
@@ -1306,6 +1358,8 @@
           healingDiv.textContent = "None (Original selector matched)";
         }
       }
+      const approvalDiv = $("step-viewer-approval");
+      if (approvalDiv) approvalDiv.textContent = step.approval ? approvalLine(step.approval) : "-";
 
 
       const previewDiv = $("step-viewer-screenshot");
@@ -1801,6 +1855,7 @@
     $("idempotency-smoke").addEventListener("click", runIdempotencySmoke);
     $("refresh-dlq").addEventListener("click", refreshDlq);
     $("bulk-replay-dlq").addEventListener("click", bulkReplayDlq);
+    $("recover-stuck-tasks").addEventListener("click", recoverStuckTasks);
     $("create-task").addEventListener("click", createTask);
     $("register-skills").addEventListener("click", registerBuiltInSkills);
     $("approve").addEventListener("click", approveSelected);
@@ -1812,6 +1867,7 @@
     $("trace-lookup-btn").addEventListener("click", lookupTrace);
     // --- V1.3 Live Screen Telemetry & WebSocket 直播 ---
     let currentLiveSocket = null;
+    let liveStreamGeneration = 0;
 
     // Takeover buttons follow the worker's state: each live frame carries `paused`.
     function applyTakeoverState(paused) {
@@ -1826,24 +1882,53 @@
       if ($("btn-send-keys")) $("btn-send-keys").disabled = !paused;
     }
 
-    function startLiveStream(taskId) {
+    function showLiveNotAuthorised() {
+      const statusPill = $("live-status-pill");
+      if (statusPill) {
+        statusPill.className = "status failed";
+        statusPill.textContent = "Live stream not authorised";
+      }
+    }
+
+    // The socket needs a single-use ticket (v1.5.1): fetch one before every open.
+    async function startLiveStream(taskId) {
       stopLiveStream();
+      const generation = liveStreamGeneration;
       const imgEl = $("live-screen-img");
       const placeholder = $("live-screen-placeholder");
       const statusPill = $("live-status-pill");
       const abortBtn = $("btn-abort-task");
 
       if (abortBtn) abortBtn.disabled = false;
+
+      let ticket;
+      try {
+        const res = await getJson(`/v1/tasks/${taskId}/live-stream/ticket`, {method: "POST"}, "operator");
+        ticket = res.ticket;
+      } catch (e) {
+        if (generation === liveStreamGeneration) showLiveNotAuthorised();
+        return;
+      }
+      if (generation !== liveStreamGeneration) return;  // a newer start or a stop happened meanwhile
+
       if (statusPill) {
         statusPill.className = "status pass";
         statusPill.textContent = "● LIVE STREAMING";
       }
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/v1/tasks/${taskId}/live-stream`;
+      const wsUrl = `${protocol}//${window.location.host}/v1/tasks/${taskId}/live-stream?ticket=${encodeURIComponent(ticket)}`;
 
       try {
-        currentLiveSocket = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        currentLiveSocket = socket;
+        let refused = false;
+        socket.onclose = (event) => {
+          if (event.code === 4401) {
+            refused = true;
+            if (currentLiveSocket === socket) showLiveNotAuthorised();
+          }
+        };
         currentLiveSocket.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data);
@@ -1865,6 +1950,8 @@
               stopLiveStream();
             } else if (payload.type === "takeover_state") {
               applyTakeoverState(!!payload.paused);
+            } else if (payload.type === "approval_state") {
+              refreshActionApproval(taskId);
             }
           } catch (e) {}
         };
@@ -1896,8 +1983,8 @@
         if ($("remote-key-input")) $("remote-key-input").disabled = false;
         if ($("btn-send-keys")) $("btn-send-keys").disabled = false;
 
-        currentLiveSocket.onerror = () => {
-          pollLiveFrame(taskId);
+        socket.onerror = () => {
+          if (!refused) pollLiveFrame(taskId);  // a 4401 refusal is not a network fault: no fallback
         };
       } catch (e) {
         pollLiveFrame(taskId);
@@ -1905,6 +1992,7 @@
     }
 
     function stopLiveStream() {
+      liveStreamGeneration += 1;
       if (currentLiveSocket) {
         try { currentLiveSocket.close(); } catch (e) {}
         currentLiveSocket = null;
@@ -1928,6 +2016,101 @@
           if (placeholder) placeholder.style.display = "none";
         }
       } catch (e) {}
+    }
+
+    // --- v1.5.1 Action Approval: a gated step waits here for an approver's decision ---
+    let actionApprovalTimer = null;
+
+    function approvalLine(approval) {
+      let line = `Approval: ${approval.status || "-"}`;
+      if (approval.approver) line += ` by ${approval.approver}`;
+      if (approval.reason) line += ` — ${approval.reason}`;
+      return line;
+    }
+
+    function renderActionApproval(taskId, data) {
+      const panel = $("action-approval-panel");
+      if (!panel) return;
+      clearInterval(actionApprovalTimer);
+      actionApprovalTimer = null;
+      const pending = !!(data && data.pending);
+      if (pending && panel.dataset.requestId !== data.request_id) $("action-approval-message").textContent = "";
+      panel.dataset.taskId = taskId || "";
+      panel.dataset.requestId = pending ? data.request_id : "";
+      $("action-approval-state").textContent = pending
+        ? `Step ${data.step_no ?? "-"} is waiting for approval.`
+        : "No action is waiting for approval.";
+      let target = "-";
+      let value = "-";
+      if (pending) {
+        target = data.target || "-";
+        if (data.original_target && data.original_target !== data.target) {
+          target += ` · healed from ${data.original_target} (${data.strategy || "-"}, ${data.confidence ?? "-"})`;
+        }
+        if (data.value !== null && data.value !== undefined) value = String(data.value);
+        else if (data.value_length !== null && data.value_length !== undefined) value = `(hidden, ${data.value_length} characters)`;
+      }
+      $("action-approval-kind").textContent = pending ? (data.kind || "-") : "-";
+      $("action-approval-target").textContent = target;
+      $("action-approval-value").textContent = value;
+      $("action-approval-url").textContent = pending ? (data.url || "-") : "-";
+      $("action-approval-reason").textContent = pending ? (data.reason || "-") : "-";
+      $("btn-approve-action").disabled = !pending;
+      $("btn-deny-action").disabled = !pending;
+      const countdown = $("action-approval-countdown");
+      countdown.textContent = "-";
+      if (pending && data.expires_at) {
+        // expires_at is Unix seconds from the API; accept an ISO string too.
+        const expiresAt = typeof data.expires_at === "number" ? data.expires_at * 1000 : new Date(data.expires_at).getTime();
+        const tick = () => {
+          const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+          countdown.textContent = left > 0 ? `Expires in ${left}s` : "Expired";
+          if (left <= 0) { clearInterval(actionApprovalTimer); actionApprovalTimer = null; }
+        };
+        tick();
+        actionApprovalTimer = setInterval(tick, 1000);
+      }
+    }
+
+    async function refreshActionApproval(taskId) {
+      if (!taskId) return;
+      try {
+        const data = await getJson(`/v1/tasks/${taskId}/action-approval`, {}, "approver");
+        if (currentTaskId && currentTaskId !== taskId) return;  // another task was selected meanwhile
+        const message = $("action-approval-message");
+        if (message.textContent.startsWith("Approval state unavailable")) message.textContent = "";
+        renderActionApproval(taskId, data);
+      } catch (e) {
+        if (currentTaskId && currentTaskId !== taskId) return;
+        // Never show the idle text for a failed lookup: an approval may be waiting.
+        renderActionApproval(taskId, {pending: false});
+        $("action-approval-state").textContent = "";
+        $("action-approval-message").textContent = `Approval state unavailable: ${e.message}`;
+      }
+    }
+
+    async function decideActionApproval(approved) {
+      const panel = $("action-approval-panel");
+      const taskId = panel.dataset.taskId;
+      const requestId = panel.dataset.requestId;
+      if (!taskId || !requestId) return;
+      $("btn-approve-action").disabled = true;
+      $("btn-deny-action").disabled = true;
+      const reason = ($("action-approval-note").value || "").trim();
+      try {
+        await getJson(`/v1/tasks/${taskId}/action-approval/${encodeURIComponent(requestId)}`, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({approved, reason}),
+        }, "approver");
+        $("action-approval-note").value = "";
+        $("action-approval-message").textContent = "";
+      } catch (err) {
+        $("action-approval-message").textContent = String(err.message).startsWith("409")
+          ? "This action is no longer waiting."
+          : `Decision failed: ${err.message}`;
+      }
+      await refreshActionApproval(taskId);
     }
 
     // --- V1.4 雙向接管 (HITL) 互動控制 ---
@@ -2034,10 +2217,9 @@
       try {
         const data = await getJson("/v1/ops/dlp/status", {}, "operator");
         if ($("dlp-status")) setStatus("dlp-status", data.status === "active" ? "pass" : "warn");
-        if ($("dlp-masked-count")) $("dlp-masked-count").textContent = data.masked_elements_count ?? 0;
-        if ($("dlp-redacted-count")) $("dlp-redacted-count").textContent = data.redacted_strings_count ?? 0;
+        if ($("dlp-masked-count")) $("dlp-masked-count").textContent = data.masked_tasks_count ?? 0;
         if ($("dlp-shield-badge")) {
-          $("dlp-shield-badge").textContent = `DLP: Shielded (${data.masked_elements_count || 0})`;
+          $("dlp-shield-badge").textContent = `DLP: Shielded (${data.masked_tasks_count || 0})`;
         }
       } catch (e) {}
     }
@@ -2127,6 +2309,8 @@
     if ($("btn-pause-takeover")) $("btn-pause-takeover").addEventListener("click", pauseTakeover);
     if ($("btn-resume-takeover")) $("btn-resume-takeover").addEventListener("click", resumeTakeover);
     if ($("btn-send-keys")) $("btn-send-keys").addEventListener("click", sendRemoteKeys);
+    if ($("btn-approve-action")) $("btn-approve-action").addEventListener("click", () => decideActionApproval(true));
+    if ($("btn-deny-action")) $("btn-deny-action").addEventListener("click", () => decideActionApproval(false));
     if ($("create-matrix-task")) $("create-matrix-task").addEventListener("click", createMatrixTask);
     if ($("refresh-matrix")) $("refresh-matrix").addEventListener("click", refreshMatrixSummary);
     if ($("refresh-dlp")) $("refresh-dlp").addEventListener("click", refreshDlpStatus);

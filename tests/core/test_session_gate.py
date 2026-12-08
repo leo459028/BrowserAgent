@@ -195,6 +195,28 @@ async def test_malformed_goto_url_is_navigation_blocked(make_session):
         await gs.goto("http://[bad/x")
 
 
+async def test_wait_for_uses_its_own_shorter_timeout(make_session, site):
+    import time
+
+    gs = await make_session(action_timeout_seconds=30)
+    await gs.goto(site.allowed + "/index.html")
+    started = time.monotonic()
+    with pytest.raises(ActionFailed):
+        await gs.act(ActionRequest(kind="wait_for", target="#never", args={"timeout_ms": 300}))
+    assert time.monotonic() - started < 3
+
+
+async def test_wait_for_timeout_cannot_exceed_the_action_timeout(make_session, site):
+    import time
+
+    gs = await make_session(action_timeout_seconds=1)
+    await gs.goto(site.allowed + "/index.html")
+    started = time.monotonic()
+    with pytest.raises(ActionFailed):
+        await gs.act(ActionRequest(kind="wait_for", target="#never", args={"timeout_ms": 60000}))
+    assert time.monotonic() - started < 5
+
+
 async def test_short_human_text_does_not_corrupt_structural_event_fields(make_session, site):
     from browser_guard import ControlCommand
     from browser_guard.control import InProcessControlChannel

@@ -154,7 +154,10 @@ async def _exec_select(page: Page, request: ActionRequest) -> Any:
 
 async def _exec_wait_for(page: Page, request: ActionRequest) -> Any:
     if request.target:
-        await page.locator(request.target).wait_for(state="visible", timeout=_ms(request))
+        timeout = _ms(request)
+        if request.args.get("timeout_ms") is not None:
+            timeout = min(float(request.args["timeout_ms"]), timeout)
+        await page.locator(request.target).wait_for(state="visible", timeout=timeout)
     else:
         await page.wait_for_timeout(float(request.args.get("ms") or 0))
 

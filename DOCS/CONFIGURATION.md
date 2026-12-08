@@ -9,7 +9,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | Variable | Default / Example | Description |
 | :--- | :--- | :--- |
 | `APP_NAME` | `browser-agent` | Application name displayed in OpenAPI documentation and headers. |
-| `APP_VERSION` | `1.5.0` | Semantic release version. |
+| `APP_VERSION` | `1.5.1` | Semantic release version. |
 | `APP_ENV` | `local` | Deployment environment identifier (`local`, `staging`, `production`). |
 | `APP_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `APP_SECRET_KEY` | `change-me` | Secret key used to sign local development HS256 tokens. Must be modified in production. |
@@ -50,9 +50,13 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `LIVE_BROADCAST_ENABLED` | `true` | When true the worker gives each session the live hub as frame sink (one JPEG frame per action, one per second while paused). |
 | `SELF_HEALING_ENABLED` | `true` | Enables heuristic multi-attribute selector self-healing cascade. |
 | `SELF_HEALING_THRESHOLD` | `0.65` | Similarity a healed selector must reach. Read by the worker since v1.5.0: `HeuristicLocatorResolver(SELF_HEALING_THRESHOLD)`. |
+| `SELF_HEALING_ON_HEAL` | `allow` | (v1.5.1) What an action on a healed target needs: `allow` (runs), `require_approval` (waits for **Approve Action** / **Deny Action**, as a `require_approval` plan step does) or `deny` (the step fails with `PolicyDenied`). Passed to `SessionConfig.on_heal`; any other value fails at startup. |
+| `ACTION_APPROVAL_TIMEOUT_SECONDS` | `300` | (v1.5.1) How long an action flagged for approval waits for a decision; when it runs out the task ends `failed` (`ApprovalTimeout`). Must be > 0 (the settings refuse 0 or a negative value at startup). |
+| `LIVE_STREAM_TICKET_TTL_SECONDS` | `30` | (v1.5.1) Lifetime of the single-use ticket from `POST /v1/tasks/{id}/live-stream/ticket` (`expires_in` in the response). Must be > 0 (the settings refuse 0 or a negative value at startup). |
+| `LIVE_STREAM_ALLOWED_ORIGINS` | (empty) | (v1.5.1) Comma list of browser origins (`scheme://host[:port]`, e.g. `https://ops.example.com`) allowed to open the live-stream WebSocket. Empty means the origin's `host[:port]` must equal the request's `Host` header. **Behind a reverse proxy or ingress that rewrites `Host`** (for example to the upstream service name) the same-host rule refuses the Operations Center's own socket (close code `4401`, audit `task.live_stream_denied` with `reason: origin`): list the public origin(s) here, or make the proxy preserve `Host`. A missing `Origin` (a non-browser client) is allowed; the ticket is still required. |
 | `DATABASE_URL` | `postgresql+psycopg://agent:agent@postgres:5432/agent` | PostgreSQL database connection string. |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis instance connection string. |
-| `RELIABILITY_STORE` | `memory` (code default; `redis` in `.env.example` and Compose) | Reliability backend store (`redis` or `memory`). Also selects the control channel and live hub: `redis` uses `ba:control:{task_id}` and `ba:live:{task_id}` so API and worker can run in separate containers; `memory` works only when both run in one process. |
+| `RELIABILITY_STORE` | `memory` (code default; `redis` in `.env.example` and Compose) | Reliability backend store (`redis` or `memory`). Also selects the control channel, live hub, live-stream ticket store and approval broker: `redis` uses `ba:control:{task_id}`, `ba:live:{task_id}`, `ba:ws-ticket:{ticket}` and `ba:approval:*` so API and worker can run in separate containers; `memory` works only when both run in one process (the stuck-task reaper included: with `memory` its task locks are per process). |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | Kafka broker bootstrap list. |
 | `DLQ_TOPIC` | `agent.tasks.dlq` | Dead Letter Queue topic for permanently failed tasks. |
 | `ARTIFACT_BACKEND` | `local` | Artifact storage driver (`local` or `s3`). The local Compose stack uses `local` (shared `artifacts` volume); `docker-compose.s3.yml` and the production Compose file use `s3`. |
@@ -64,7 +68,10 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `ALLOWLIST_DOMAINS` | `example.com,example.org` | Comma-separated navigation allowlist (exact host or any subdomain, case-insensitive). **Empty denies everything** (`/readyz` reports `degraded`); `*` allows all hosts explicitly. Applied at task creation (`metadata.domains`, plan `goto` URLs) and by the session to every navigation. |
 | `TASK_CREATE_RATE_LIMIT_PER_MINUTE` | `60` | Client rate limit per minute for task submissions. |
 | `TASK_LOCK_TTL_SECONDS` | `300` | Distributed lock lease duration for executing workers; a heartbeat thread renews it while a task runs. |
-| `MAX_TASK_RETRIES` | `2` | Attempts for infrastructure errors before routing a task to the DLQ. Deterministic step failures are never retried. |
+| `MAX_TASK_RETRIES` | `2` | Attempts for infrastructure errors before routing a task to the DLQ. Deterministic step failures are never retried. Since v1.5.1 also the number of times the stuck-task reaper re-queues a task whose worker died; after that the task goes to the DLQ (`WorkerLost`). |
+| `STUCK_TASK_GRACE_SECONDS` | `60` | (v1.5.1) The reaper recovers an `executing` task only when it has been unchanged this long **and** its task lock is free (the lock expires `TASK_LOCK_TTL_SECONDS` after the worker's heartbeat stops). |
+| `STUCK_QUEUED_SECONDS` | `900` | (v1.5.1) A `queued` task unchanged this long (or whose queue publish failed) with a free lock is republished, at most once per this window. |
+| `STUCK_TASK_SWEEP_INTERVAL_SECONDS` | `30` | (v1.5.1) Seconds between reaper sweeps. A sweep runs in the worker loop when a Kafka poll returns no message; the reliability-store lock `reaper:sweep` (TTL = the interval) lets one worker sweep per interval. |
 | `WORKER_MAX_POLL_INTERVAL_SECONDS` | `1800` | Kafka consumer `max_poll_interval_ms` (in seconds) so a long task, including a paused takeover, does not trigger a consumer-group rebalance. |
 | `TASK_TIMEOUT_SECONDS` | `120` | Per-action timeout in seconds (`SessionConfig.action_timeout_seconds`). With self-healing on, a missing target is probed for at most 3 s before the resolver runs. |
 | `BROWSER_HEADLESS` | `true` | Launches Playwright in headless mode. |
@@ -90,7 +97,7 @@ BrowserAgent provides production-ready Helm 3 chart templates under `deploy/helm
 
 ```text
 deploy/helm/browser-agent/
-├── Chart.yaml                  # Chart definition (version 1.5.0)
+├── Chart.yaml                  # Chart definition (version 1.5.1)
 ├── values.yaml                 # Production default configurations
 └── templates/
     ├── NOTES.txt               # Post-installation instructions
@@ -103,6 +110,8 @@ deploy/helm/browser-agent/
     ├── ingress.yaml            # Ingress routing rules
     └── keda-scaledobject.yaml  # KEDA Kafka Lag horizontal autoscaler
 ```
+
+The v1.5.1 settings are chart values under `config` (rendered into the ConfigMap): `liveStreamTicketTtlSeconds` (30), `liveStreamAllowedOrigins` (`""`), `selfHealingOnHeal` (`allow`), `actionApprovalTimeoutSeconds` (300), `stuckTaskGraceSeconds` (60), `stuckQueuedSeconds` (900), `stuckTaskSweepIntervalSeconds` (30). Set `liveStreamAllowedOrigins` to the ingress origin (e.g. `https://agent.internal.example.com`) when the ingress does not pass the original `Host` to the API. The Kustomize `deploy/k8s/configmap.yaml` and `.env.production.example` carry the same seven variables with the same defaults.
 
 ### Validating Helm Templates:
 ```bash

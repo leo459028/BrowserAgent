@@ -156,3 +156,46 @@ def test_worker_never_falls_back_for_a_corrupted_caller_plan(db, seed_task, site
     task, steps = load(db, task_id)
     assert task.status == "failed" and task.metadata_["error"]["type"] == "PlanValidationError"
     assert steps == [] and "task.plan_fallback_used" not in audit_actions(db, task_id)
+
+
+@pytest.mark.parametrize("step, message", [
+    ({"action": "select", "value": "x"}, "select requires target"),
+    ({"action": "select", "target": "#c"}, "select requires value"),
+    ({"action": "wait_for"}, "wait_for requires target"),
+    ({"action": "wait_for", "target": "#a", "timeout_ms": "yes"}, "timeout_ms must be a positive integer"),
+    ({"action": "wait_for", "target": "#a", "timeout_ms": 0}, "timeout_ms must be a positive integer"),
+    ({"action": "wait_for", "target": "#a", "timeout_ms": -5}, "timeout_ms must be a positive integer"),
+    ({"action": "wait_for", "target": "#a", "timeout_ms": 1.5}, "timeout_ms must be a positive integer"),
+    ({"action": "wait_for", "target": "#a", "timeout_ms": True}, "timeout_ms must be a positive integer"),
+    ({"action": "click", "target": "#a", "timeout_ms": 100}, "timeout_ms is only allowed on wait_for"),
+    ({"action": "click", "target": "#a", "require_approval": "yes"}, "require_approval must be a boolean"),
+    ({"action": "fill", "target": "#a", "value": "v", "secret": "yes"}, "secret must be a boolean"),
+    ({"action": "click", "target": "#a", "secret": True}, "secret is only allowed on fill and select"),
+])
+def test_invalid_new_step_keys_are_422(client, fake_session, step, message):
+    r = client.post("/v1/tasks", json=body(plan=[{"action": "goto", "url": "https://example.com/a"}, step]), headers=creator())
+    assert r.status_code == 422
+    first = r.json()["detail"]["errors"][0]
+    assert first["step_no"] == 2 and first["message"] == message and fake_session.added == []
+
+
+def test_timeout_ms_above_the_task_timeout_is_422(client, fake_session):  # spec 5.4
+    limit = get_settings().task_timeout_seconds * 1000
+    over = [{"action": "goto", "url": "https://example.com/a"},
+            {"action": "wait_for", "target": "#a", "timeout_ms": limit + 1}]
+    r = client.post("/v1/tasks", json=body(plan=over), headers=creator())
+    assert r.status_code == 422
+    first = r.json()["detail"]["errors"][0]
+    assert first["step_no"] == 2 and first["message"] == f"timeout_ms must be at most {limit}"
+    assert fake_session.added == []
+    at = [over[0], {"action": "wait_for", "target": "#a", "timeout_ms": limit}]
+    assert client.post("/v1/tasks", json=body(plan=at), headers=creator()).status_code == 200
+
+
+def test_plan_with_all_new_keys_is_accepted(client, fake_session):
+    plan = [{"action": "goto", "url": "https://example.com/a"},
+            {"action": "select", "target": "#c", "value": "green", "secret": True, "require_approval": True},
+            {"action": "wait_for", "target": "#late", "timeout_ms": 4000},
+            {"action": "fill", "target": "#p", "value": "x", "secret": True}]
+    r = client.post("/v1/tasks", json=body(plan=plan), headers=creator())
+    assert r.status_code == 200 and only_task(fake_session).metadata_["plan"] == plan

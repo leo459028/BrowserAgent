@@ -64,10 +64,10 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ARTIFACT_BACKEND: local
       ARTIFACT_BASE_PATH: /data/artifacts
-      ALLOWLIST_DOMAINS: example.com,example.org
+      ALLOWLIST_DOMAINS: ${ALLOWLIST_DOMAINS:-example.com,example.org}
       TASK_CREATE_RATE_LIMIT_PER_MINUTE: 60
       IDEMPOTENCY_TTL_SECONDS: 86400
-      TASK_LOCK_TTL_SECONDS: 300
+      TASK_LOCK_TTL_SECONDS: ${TASK_LOCK_TTL_SECONDS:-300}
       WORKER_SERVICE_ID: worker-local
       DLQ_TOPIC: agent.tasks.dlq
       AUTH_MODE: local
@@ -92,10 +92,10 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ARTIFACT_BACKEND: local
       ARTIFACT_BASE_PATH: /data/artifacts
-      ALLOWLIST_DOMAINS: example.com,example.org
+      ALLOWLIST_DOMAINS: ${ALLOWLIST_DOMAINS:-example.com,example.org}
       TASK_CREATE_RATE_LIMIT_PER_MINUTE: 60
       IDEMPOTENCY_TTL_SECONDS: 86400
-      TASK_LOCK_TTL_SECONDS: 300
+      TASK_LOCK_TTL_SECONDS: ${TASK_LOCK_TTL_SECONDS:-300}
       WORKER_MAX_POLL_INTERVAL_SECONDS: 1800
       WORKER_SERVICE_ID: worker-local
       DLQ_TOPIC: agent.tasks.dlq

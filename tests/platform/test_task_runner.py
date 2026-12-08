@@ -129,21 +129,20 @@ def test_channel_is_cleared_when_the_session_ends(db, seed_task, site, monkeypat
     import asyncio
 
     from browser_agent.execution.control import MemoryControlChannel
-    from browser_agent.execution.event_sink import SqlAlchemyEventSink
-    from browser_guard import ControlCommand
+    from browser_guard import ControlCommand, GovernedSession
 
     plan = [goto(site), {"action": "screenshot"}]
     task_id = seed_task(db, plan=plan)
     use_plan(monkeypatch, plan)
     channel = MemoryControlChannel()
-    original = SqlAlchemyEventSink.note_step
+    original = GovernedSession.capture_html
 
-    def late_pause(self, step_no, extra):
-        original(self, step_no, extra)
-        if step_no == len(plan):
-            channel.send(str(task_id), ControlCommand("pause", {"reason": "too late"}))
+    async def late_pause(self, *args, **kwargs):
+        # Runs after the post-loop checkpoint: the command arrives too late to be applied.
+        channel.send(str(task_id), ControlCommand("pause", {"reason": "too late"}))
+        return await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(SqlAlchemyEventSink, "note_step", late_pause)
+    monkeypatch.setattr(GovernedSession, "capture_html", late_pause)
     run(db, task_id, site, control=channel)
     assert load(db, task_id)[0].status == "completed"
     assert asyncio.run(channel.receive(str(task_id), 0)) == []

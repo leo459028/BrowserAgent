@@ -53,7 +53,9 @@ class FakeSession:
         tasks_list = list(self.tasks.values())
         if "matrix_id" in str(stmt):
             tasks_list = [t for t in tasks_list if getattr(t, "matrix_id", None) is not None]
+        masked = sum(1 for t in self.tasks.values() if getattr(t, "dlp_masked", False))
         return SimpleNamespace(
+            scalar_one=lambda: masked,
             scalars=lambda: SimpleNamespace(
                 all=lambda: tasks_list,
                 first=lambda: tasks_list[0] if tasks_list else None,

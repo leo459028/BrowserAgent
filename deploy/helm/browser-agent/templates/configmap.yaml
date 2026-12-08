@@ -24,6 +24,13 @@ data:
   SELF_HEALING_ENABLED: {{ .Values.config.selfHealingEnabled | quote }}
   SELF_HEALING_THRESHOLD: {{ .Values.config.selfHealingThreshold | quote }}
   LIVE_BROADCAST_ENABLED: {{ .Values.config.liveBroadcastEnabled | quote }}
+  LIVE_STREAM_TICKET_TTL_SECONDS: {{ .Values.config.liveStreamTicketTtlSeconds | quote }}
+  LIVE_STREAM_ALLOWED_ORIGINS: {{ .Values.config.liveStreamAllowedOrigins | quote }}
+  SELF_HEALING_ON_HEAL: {{ .Values.config.selfHealingOnHeal | quote }}
+  ACTION_APPROVAL_TIMEOUT_SECONDS: {{ .Values.config.actionApprovalTimeoutSeconds | quote }}
+  STUCK_TASK_GRACE_SECONDS: {{ .Values.config.stuckTaskGraceSeconds | quote }}
+  STUCK_QUEUED_SECONDS: {{ .Values.config.stuckQueuedSeconds | quote }}
+  STUCK_TASK_SWEEP_INTERVAL_SECONDS: {{ .Values.config.stuckTaskSweepIntervalSeconds | quote }}
   KMS_PROVIDER: {{ .Values.config.kmsProvider | quote }}
   KMS_KEY_ID: {{ .Values.config.kmsKeyId | quote }}
   KMS_REGION: {{ .Values.config.kmsRegion | quote }}

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
-SUPPORTED_ACTIONS = {"goto", "click", "fill", "press", "wait", "extract_text", "screenshot"}
+SUPPORTED_ACTIONS = {"goto", "click", "fill", "press", "wait", "extract_text", "screenshot", "select", "wait_for"}
 PLANNER_VERSION = "heuristic-v0.4"
 
 
@@ -43,7 +43,7 @@ class PlannerOutput:
     errors: list[dict[str, Any]]
 
 
-def validate_plan_output(output: dict[str, Any]) -> PlannerOutput:
+def validate_plan_output(output: dict[str, Any], *, max_timeout_ms: int | None = None) -> PlannerOutput:
     steps = output.get("steps")
     errors: list[PlannerValidationError] = []
     validated_steps: list[PlannerStep] = []
@@ -60,7 +60,7 @@ def validate_plan_output(output: dict[str, Any]) -> PlannerOutput:
         if action not in SUPPORTED_ACTIONS:
             errors.append(PlannerValidationError(index, action, f"unsupported action: {action}"))
             continue
-        errors.extend(_validate_step_fields(index, action, step))
+        errors.extend(_validate_step_fields(index, action, step, max_timeout_ms=max_timeout_ms))
         if not _is_json_serializable(step):
             errors.append(PlannerValidationError(index, action, "step input_data must be JSON serializable"))
             continue
@@ -111,17 +111,38 @@ def build_planner_metadata(output: dict[str, Any], task: dict[str, Any]) -> dict
     }
 
 
-def _validate_step_fields(step_no: int, action: str, step: dict[str, Any]) -> list[PlannerValidationError]:
+def _validate_step_fields(step_no: int, action: str, step: dict[str, Any], *,
+                          max_timeout_ms: int | None = None) -> list[PlannerValidationError]:
     errors: list[PlannerValidationError] = []
     if action == "goto" and not step.get("url"):
         errors.append(PlannerValidationError(step_no, action, "goto requires url"))
-    if action in {"click", "extract_text"} and not step.get("target"):
+    if action in {"click", "extract_text", "wait_for"} and not step.get("target"):
         errors.append(PlannerValidationError(step_no, action, f"{action} requires target"))
     if action == "fill":
         if not step.get("target"):
             errors.append(PlannerValidationError(step_no, action, "fill requires target"))
         if "value" not in step:
             errors.append(PlannerValidationError(step_no, action, "fill requires value"))
+    if action == "select":
+        if not step.get("target"):
+            errors.append(PlannerValidationError(step_no, action, "select requires target"))
+        if "value" not in step:
+            errors.append(PlannerValidationError(step_no, action, "select requires value"))
+    if "timeout_ms" in step:
+        timeout = step["timeout_ms"]
+        if action != "wait_for":
+            errors.append(PlannerValidationError(step_no, action, "timeout_ms is only allowed on wait_for"))
+        elif isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            errors.append(PlannerValidationError(step_no, action, "timeout_ms must be a positive integer"))
+        elif max_timeout_ms is not None and timeout > max_timeout_ms:
+            errors.append(PlannerValidationError(step_no, action, f"timeout_ms must be at most {max_timeout_ms}"))
+    if "require_approval" in step and not isinstance(step["require_approval"], bool):
+        errors.append(PlannerValidationError(step_no, action, "require_approval must be a boolean"))
+    if "secret" in step:
+        if not isinstance(step["secret"], bool):
+            errors.append(PlannerValidationError(step_no, action, "secret must be a boolean"))
+        elif step["secret"] and action not in {"fill", "select"}:
+            errors.append(PlannerValidationError(step_no, action, "secret is only allowed on fill and select"))
     if action == "press":
         if not step.get("target"):
             errors.append(PlannerValidationError(step_no, action, "press requires target"))
@@ -160,9 +181,13 @@ class PlanValidationError(ValueError):
         self.errors = errors
 
 
-def validate_caller_plan(plan: Any) -> list[dict[str, Any]]:
-    """Return the validated steps of a caller-supplied plan, or raise PlanValidationError."""
-    validated = validate_plan_output({"steps": plan})
+def validate_caller_plan(plan: Any, *, max_timeout_ms: int | None = None) -> list[dict[str, Any]]:
+    """Return the validated steps of a caller-supplied plan, or raise PlanValidationError.
+
+    ``max_timeout_ms`` (``TASK_TIMEOUT_SECONDS`` x 1000) bounds ``wait_for.timeout_ms`` at submission;
+    the worker re-validates without it, and the core clamps the wait to the action timeout anyway.
+    """
+    validated = validate_plan_output({"steps": plan}, max_timeout_ms=max_timeout_ms)
     if not validated.valid:
         raise PlanValidationError(validated.errors)
     return [step.as_dict() for step in validated.steps]

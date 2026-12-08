@@ -35,7 +35,10 @@ class Orchestrator:
         metadata.pop("planner", None)
         if "plan" in metadata:
             # A caller-supplied plan is validated before anything is written (PlanValidationError).
-            metadata["plan"] = validate_caller_plan(metadata["plan"])
+            from .config import get_settings
+
+            metadata["plan"] = validate_caller_plan(
+                metadata["plan"], max_timeout_ms=int(get_settings().task_timeout_seconds) * 1000)
             metadata["planner"] = dict(CALLER_PLANNER_METADATA)
         if idempotency_key or request_hash:
             reliability = dict(metadata.get("reliability") or {})
@@ -183,16 +186,8 @@ class Orchestrator:
         from .config import get_settings
 
         settings = get_settings()
-
-        # V1.3 優先權佇列路由（priority > 0 走 high，priority < 0 走 batch，priority == 0 走預設 queued）
+        topic = queue_topic_for(task, settings)
         task_priority = getattr(task, "priority", 0) or 0
-        topic = settings.queue_default_topic
-        if getattr(settings, "multi_priority_enabled", True):
-            if task_priority > 0:
-                topic = getattr(settings, "queue_high_topic", "agent.tasks.high")
-            elif task_priority < 0:
-                topic = getattr(settings, "queue_batch_topic", "agent.tasks.batch")
-
 
         task_meta = getattr(task, "metadata_", {}) or {}
         if isinstance(task_meta, dict):
@@ -202,18 +197,42 @@ class Orchestrator:
                 "priority": task_priority,
             }
         self.session.add(task)
-        event = {
-            "event_id": str(uuid.uuid4()),
-            "event_type": "task.queued",
-            "task_id": str(task.id),
-            "tenant_id": str(task.tenant_id),
-            "priority": task_priority,
-            "queue_topic": topic,
-            "approved_by": approved_by_label,
-            "note": note,
-            "correlation_id": getattr(task, "correlation_id", None),
-            **(actor_payload or {}),
-        }
+        event = queued_event(task, topic, approved_by=approved_by_label, note=note, actor_payload=actor_payload)
         commit_then_publish(self.session, task, lambda: self.bus.publish(topic, str(task.id), event),
                             revert_status=previous_status, actor=approved_by_label)
         return approval
+
+
+def queue_topic_for(task: models.Task, settings) -> str:
+    """V1.3 優先權佇列路由（priority > 0 走 high，priority < 0 走 batch，priority == 0 走預設 queued）"""
+    task_priority = getattr(task, "priority", 0) or 0
+    topic = settings.queue_default_topic
+    if getattr(settings, "multi_priority_enabled", True):
+        if task_priority > 0:
+            topic = getattr(settings, "queue_high_topic", "agent.tasks.high")
+        elif task_priority < 0:
+            topic = getattr(settings, "queue_batch_topic", "agent.tasks.batch")
+    return topic
+
+
+def queued_event(task: models.Task, topic: str, *, approved_by: str | None, note: str | None,
+                 actor_payload: dict | None = None) -> dict:
+    """The `task.queued` message a worker consumes (task_id, trace context optional)."""
+    return {
+        "event_id": str(uuid.uuid4()),
+        "event_type": "task.queued",
+        "task_id": str(task.id),
+        "tenant_id": str(task.tenant_id),
+        "priority": getattr(task, "priority", 0) or 0,
+        "queue_topic": topic,
+        "approved_by": approved_by,
+        "note": note,
+        "correlation_id": getattr(task, "correlation_id", None),
+        **(actor_payload or {}),
+    }
+
+
+def publish_queued_task(bus, task: models.Task, settings, *, actor: str | None, note: str | None) -> None:
+    """Publish a task's queue message with the approve path's topic choice and event shape."""
+    topic = queue_topic_for(task, settings)
+    bus.publish(topic, str(task.id), queued_event(task, topic, approved_by=actor, note=note))

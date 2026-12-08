@@ -187,7 +187,7 @@ def main():
         assert status == 200, f"Readiness failed: {readiness}"
         app_info = readiness.get("app", {})
         log(f"  App Version: {app_info.get('version')}")
-        assert app_info.get("version") in ("1.4.0", "1.4.2", "1.5.0-alpha.1", "1.5.0")
+        assert app_info.get("version") in ("1.4.0", "1.4.2", "1.5.0-alpha.1", "1.5.0", "1.5.1")
         log("✓ Operations Readiness 檢驗通過 (版本 1.4.0)")
 
         # 3. 告警中心檢驗
@@ -203,7 +203,7 @@ def main():
         status, dlp_status = http_req(BASE_URL, "/v1/ops/dlp/status", token=operator_token)
         assert status == 200, f"DLP status failed: {dlp_status}"
         assert dlp_status.get("status") == "active"
-        log(f"  DLP Status: {dlp_status.get('status')}, 遮罩元素數: {dlp_status.get('masked_elements_count')}")
+        log(f"  DLP Status: {dlp_status.get('status')}, 遮罩任務數: {dlp_status.get('masked_tasks_count')}")
         log("✓ Zero-Trust DLP 防洩引擎運作正常")
 
         # 5. 跨瀏覽器矩陣任務派發與查詢

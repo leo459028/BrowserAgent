@@ -46,3 +46,32 @@ def test_step_tracker_remembers_the_current_step():
     t.bind("r1", 1, "goto")
     t.bind("r2", 2, "click")
     assert t.step_for("r1") == (1, "goto") and t.step_for(None) is None and t.current == (2, "click")
+
+
+def test_select_maps_to_the_select_kind():
+    r = to_action_request({"action": "select", "target": "#c", "value": "green", "instruction": "Colour"})
+    assert r.kind == "select" and r.target == "#c" and r.args == {"value": "green", "instruction": "Colour"}
+
+
+def test_wait_for_maps_target_and_optional_timeout():
+    r = to_action_request({"action": "wait_for", "target": "#late", "timeout_ms": 4000})
+    assert r.kind == "wait_for" and r.target == "#late" and r.args == {"timeout_ms": 4000}
+    assert to_action_request({"action": "wait_for", "target": "#late"}).args == {}
+
+
+def test_require_approval_flag_goes_to_the_context():
+    assert to_action_request({"action": "click", "target": "#go", "require_approval": True}).context == {"require_approval": True}
+    assert "require_approval" not in to_action_request({"action": "click", "target": "#go"}).context
+    assert "require_approval" not in to_action_request({"action": "click", "target": "#go", "require_approval": False}).context
+
+
+def test_secret_flag_marks_the_value_arg():
+    for action in ("fill", "select"):
+        r = to_action_request({"action": action, "target": "#x", "value": "v", "secret": True})
+        assert r.secret_args == frozenset({"value"})
+        assert to_action_request({"action": action, "target": "#x", "value": "v"}).secret_args == frozenset()
+
+
+def test_secret_value_is_hidden_in_the_recorded_request():
+    r = to_action_request({"action": "fill", "target": "#x", "value": "hunter2", "secret": True})
+    assert r.recorded()["args"]["value"] == "[SECRET]"
