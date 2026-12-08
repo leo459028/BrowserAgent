@@ -23,7 +23,7 @@ from .execution.steps import StepTracker
 from .execution.vault import build_session_vault
 from .llm import HeuristicPlanner
 from .metrics import TASK_DURATION, TASK_EXECUTED
-from .planner import build_planner_metadata
+from .planner import PlanValidationError, build_planner_metadata, validate_caller_plan
 from .services.artifacts import build_artifact_store
 from .services.tasks import add_step, mark_task_failed, set_task_status, set_task_status_with_audit
 from .skillhub import SkillHub
@@ -71,6 +71,12 @@ class TaskRunner:
     # ----------------------------------------------------------------- planning
 
     def _build_plan(self, task: models.Task) -> list[dict]:
+        metadata = task.metadata_ or {}
+        planner_block = metadata.get("planner") or {}
+        if planner_block.get("source") == "caller":
+            # A caller plan is executed as given; it never falls back (PlanValidationError is terminal).
+            plan = validate_caller_plan(metadata.get("plan"))
+            return self._resolve_skills(task, plan, dict(planner_block))
         plan = self.planner.plan({
             "title": task.title,
             "instructions": task.instructions,
@@ -142,7 +148,11 @@ class TaskRunner:
 
     def run(self, task: models.Task) -> dict:
         started = time.monotonic()
-        plan = self._build_plan(task)
+        try:
+            plan = self._build_plan(task)
+        except PlanValidationError as exc:
+            return self._failed(task, {"type": "PlanValidationError",
+                                       "message": f"invalid caller plan: {exc.errors}", "step_no": None}, started)
 
         set_task_status_with_audit(self.session, task, "executing", action="task.execution_started",
                                    actor=self.worker_actor, payload={"attempt": self.attempt})

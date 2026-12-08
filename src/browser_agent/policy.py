@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from browser_guard.guards import navigation_allowed
+
 from .config import get_settings
 
 @dataclass(frozen=True)
@@ -17,6 +19,14 @@ def evaluate_task_policy(task: dict) -> PolicyDecision:
 
     if any(d not in settings.allowlist_domain_set for d in domains):
         return PolicyDecision(False, "domain not allowlisted", False)
+
+    allowlist = sorted(settings.allowlist_domain_set)
+    plan = metadata.get("plan")
+    for step in plan if isinstance(plan, list) else []:
+        if isinstance(step, dict) and step.get("action") == "goto":
+            url = step.get("url") or step.get("target") or ""
+            if not navigation_allowed(url, allowlist):
+                return PolicyDecision(False, "plan url not allowlisted", False)
 
     if risk_level in {"high", "critical"}:
         return PolicyDecision(False, "high-risk task requires manual approval", True)

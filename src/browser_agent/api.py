@@ -55,6 +55,7 @@ from .schemas import (
 from .services.scheduler import compute_next_run, evaluate_scheduled_tasks, trigger_scheduled_task
 from .tracing.exporter import get_otlp_exporter
 from .orchestrator import Orchestrator
+from .planner import PlanValidationError, validate_caller_plan
 from .skillhub import SkillHub
 from .kafka import get_bus
 from .logging import configure_logging
@@ -394,6 +395,20 @@ def _correlation_id(request: Request) -> str:
 def actor_request_payload(actor: ActorContext) -> dict:
     return {**actor.audit_payload(), **request_context_payload()}
 
+def _invalid_plan(exc: PlanValidationError) -> HTTPException:
+    return HTTPException(status_code=422, detail={"message": "invalid plan", "errors": exc.errors})
+
+
+def _validate_template_plan(task_template: dict | None) -> None:
+    """A scheduled task template that carries metadata.plan must carry a valid one (422)."""
+    metadata = (task_template or {}).get("metadata") or {}
+    if isinstance(metadata, dict) and "plan" in metadata:
+        try:
+            validate_caller_plan(metadata["plan"])
+        except PlanValidationError as exc:
+            raise _invalid_plan(exc)
+
+
 @router.post("/v1/tasks")
 def create_task(
     req: TaskCreateRequest,
@@ -450,6 +465,9 @@ def create_task(
             request_hash=request_hash if idempotency_key else None,
         )
         session.commit()
+    except PlanValidationError as exc:
+        session.rollback()
+        raise _invalid_plan(exc)
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1070,6 +1088,7 @@ def create_scheduled_task(
     actor: ActorContext = Depends(require_roles("creator", "admin")),
     session: Session = Depends(get_session),
 ):
+    _validate_template_plan(req.task_template)
     try:
         next_run = compute_next_run(req.cron_expression)
     except ValueError as exc:
@@ -1117,6 +1136,8 @@ def update_scheduled_task(
     actor: ActorContext = Depends(require_roles("creator", "admin")),
     session: Session = Depends(get_session),
 ):
+    if req.task_template is not None:
+        _validate_template_plan(req.task_template)
     sched = session.get(models.ScheduledTask, uuid.UUID(schedule_id))
     if not sched or sched.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="scheduled task not found")
@@ -1638,6 +1659,9 @@ def create_cross_browser_matrix_tasks(
                 actor_payload=actor_request_payload(actor),
             )
             created_tasks.append(t)
+        except PlanValidationError as exc:
+            session.rollback()
+            raise _invalid_plan(exc)
         except ValueError as exc:
             session.rollback()
             raise HTTPException(status_code=400, detail=str(exc))

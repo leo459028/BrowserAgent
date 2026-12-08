@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from . import models
 from .audit import write_audit
 from .metrics import TASK_CREATED
+from .planner import CALLER_PLANNER_METADATA, validate_caller_plan
 from .policy import evaluate_task_policy
 from .security import inspect_instructions
 from .services.tasks import APPROVABLE_STATUSES, set_task_status, set_task_status_with_audit
@@ -29,7 +30,13 @@ class Orchestrator:
         security = inspect_instructions(payload["instructions"])
         if not security.allowed:
             raise ValueError(security.reason)
-        metadata = payload.get("metadata", {}) or {}
+        metadata = dict(payload.get("metadata", {}) or {})
+        # The planner block describes where the plan came from; only the platform writes it.
+        metadata.pop("planner", None)
+        if "plan" in metadata:
+            # A caller-supplied plan is validated before anything is written (PlanValidationError).
+            metadata["plan"] = validate_caller_plan(metadata["plan"])
+            metadata["planner"] = dict(CALLER_PLANNER_METADATA)
         if idempotency_key or request_hash:
             reliability = dict(metadata.get("reliability") or {})
             if idempotency_key:
