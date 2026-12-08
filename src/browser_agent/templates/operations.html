@@ -362,8 +362,7 @@
           </div>
           <div class="kv">
             <div class="label">DLP Engine</div><div><span id="dlp-status" class="status pass">Active</span></div>
-            <div class="label">Masked Elements</div><div id="dlp-masked-count" class="value">0</div>
-            <div class="label">Redacted Strings</div><div id="dlp-redacted-count" class="value">0</div>
+            <div class="label">Masked tasks</div><div id="dlp-masked-count" class="value">0</div>
             <div class="label">Active Rules</div><div id="dlp-rules" class="value" style="font-size:12px;">password, bearer_token, api_key, credit_card, ssn</div>
           </div>
         </section>
@@ -2211,10 +2210,9 @@
       try {
         const data = await getJson("/v1/ops/dlp/status", {}, "operator");
         if ($("dlp-status")) setStatus("dlp-status", data.status === "active" ? "pass" : "warn");
-        if ($("dlp-masked-count")) $("dlp-masked-count").textContent = data.masked_elements_count ?? 0;
-        if ($("dlp-redacted-count")) $("dlp-redacted-count").textContent = data.redacted_strings_count ?? 0;
+        if ($("dlp-masked-count")) $("dlp-masked-count").textContent = data.masked_tasks_count ?? 0;
         if ($("dlp-shield-badge")) {
-          $("dlp-shield-badge").textContent = `DLP: Shielded (${data.masked_elements_count || 0})`;
+          $("dlp-shield-badge").textContent = `DLP: Shielded (${data.masked_tasks_count || 0})`;
         }
       } catch (e) {}
     }

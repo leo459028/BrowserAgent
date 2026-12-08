@@ -203,7 +203,7 @@ def main():
         status, dlp_status = http_req(BASE_URL, "/v1/ops/dlp/status", token=operator_token)
         assert status == 200, f"DLP status failed: {dlp_status}"
         assert dlp_status.get("status") == "active"
-        log(f"  DLP Status: {dlp_status.get('status')}, 遮罩元素數: {dlp_status.get('masked_elements_count')}")
+        log(f"  DLP Status: {dlp_status.get('status')}, 遮罩任務數: {dlp_status.get('masked_tasks_count')}")
         log("✓ Zero-Trust DLP 防洩引擎運作正常")
 
         # 5. 跨瀏覽器矩陣任務派發與查詢

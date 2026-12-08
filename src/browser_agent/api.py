@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, We
 from fastapi import Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -1994,10 +1994,18 @@ def get_matrix_tasks_summary(
 # --- V1.4 Zero-Trust DLP 與 Multi-Cluster Federation 端點 ---
 
 @router.get("/v1/ops/dlp/status")
-def get_dlp_status_endpoint(actor: ActorContext = Depends(require_roles("operator", "admin"))):
-    """查詢 Zero-Trust DLP 動態情境防護引擎狀態"""
-    dlp = get_dlp_service()
-    return dlp.get_status()
+def get_dlp_status_endpoint(
+    actor: ActorContext = Depends(require_roles("operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """查詢 Zero-Trust DLP 動態情境防護引擎狀態；masked_tasks_count 取自資料庫（租戶範圍）"""
+    masked = session.execute(
+        select(func.count()).select_from(models.Task)
+        .where(models.Task.tenant_id == actor.tenant_id, models.Task.dlp_masked.is_(True))
+    ).scalar_one()
+    status = get_dlp_service().get_status()
+    status["masked_tasks_count"] = int(masked)
+    return status
 
 
 @router.get("/v1/ops/federation/nodes")

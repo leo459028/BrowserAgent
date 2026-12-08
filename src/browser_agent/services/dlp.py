@@ -49,8 +49,6 @@ class ZeroTrustDLPService:
         self.enabled = enabled
         self.mask_passwords = mask_passwords
         self.redact_tokens = redact_tokens
-        self._masked_elements_count = 0
-        self._redacted_strings_count = 0
 
     def redact_text(self, text: str) -> tuple[str, int]:
         """
@@ -68,8 +66,6 @@ class ZeroTrustDLPService:
                 total_matches += len(matches)
                 redacted = pattern.sub(replacement, redacted)
 
-        if total_matches > 0:
-            self._redacted_strings_count += total_matches
         return redacted, total_matches
 
     def redact_data(self, data: Any) -> Any:
@@ -90,14 +86,12 @@ class ZeroTrustDLPService:
 
     def get_status(self) -> dict[str, Any]:
         """
-        查詢 DLP 引擎運行狀態與防護統計
+        查詢 DLP 引擎設定與狀態（已遮罩任務數由 API 從資料庫讀取）
         """
         return {
             "enabled": self.enabled,
             "mask_passwords": self.mask_passwords,
             "redact_tokens": self.redact_tokens,
-            "masked_elements_count": self._masked_elements_count,
-            "redacted_strings_count": self._redacted_strings_count,
             "active_rules": [rule[0] for rule in DLP_RULES],
             "status": "active" if self.enabled else "disabled",
         }
