@@ -33,7 +33,16 @@ from .errors import (
 from .events import EventRecorder, InMemoryEventSink
 from .guards import CONTEXT_DEFAULTS, DEFAULT_MASK_SELECTORS, install_dlp_mask, install_network_guard, navigation_allowed
 from .policy import RulePolicy
-from .ports import ApprovalGate, ArtifactStore, BrowserProvider, ControlChannel, EventSink, FrameSink, Policy
+from .ports import (
+    ApprovalGate,
+    ArtifactStore,
+    BrowserProvider,
+    ControlChannel,
+    EventSink,
+    FrameSink,
+    LocatorResolver,
+    Policy,
+)
 from .redaction import Redactor
 from .types import (
     SECRET_PLACEHOLDER,
@@ -85,6 +94,8 @@ class SessionConfig:
     control: ControlChannel | None = None
     frame_sink: FrameSink | None = None
     pause_timeout_seconds: float = 300.0
+    resolver: LocatorResolver | None = None
+    on_heal: Literal["allow", "require_approval", "deny"] = "allow"
 
     def __post_init__(self) -> None:
         if isinstance(self.allow_domains, (str, bytes)):
@@ -94,6 +105,8 @@ class SessionConfig:
             raise ValueError("subresources must be 'any' or 'allowlist'")
         if self.audit_failure not in ("block", "warn"):
             raise ValueError("audit_failure must be 'block' or 'warn'")
+        if self.on_heal not in ("allow", "require_approval", "deny"):
+            raise ValueError("on_heal must be 'allow', 'require_approval' or 'deny'")
 
 
 # --------------------------------------------------------------------------- executors
@@ -680,13 +693,51 @@ class GovernedSession:
             )
         if needs_text or healed is not None:
             decision = await self._evaluate(request)
+        if healed is not None and decision.verdict != "deny":
+            if self.config.on_heal == "deny":
+                decision = Decision("deny", reason="healed targets are denied (on_heal=deny)", rule_id="on_heal")
+            elif self.config.on_heal == "require_approval" and decision.verdict != "require_approval":
+                decision = Decision(
+                    "require_approval", reason="healed targets need approval (on_heal=require_approval)",
+                    rule_id="on_heal",
+                )
         return request, healed, decision
 
     async def _resolve_target(self, request: ActionRequest) -> tuple[ActionRequest, dict | None]:
-        """Wait for the target element. Raises the Playwright error when it never appears."""
-        if request.kind != "wait_for":
-            await self._page.locator(request.target).first.wait_for(state="attached", timeout=self._timeout_ms())
-        return request, None
+        """Wait for the target element, healing it through the resolver when configured.
+
+        Raises the Playwright error when the element never appears and nothing replaces it.
+        """
+        if request.kind == "wait_for":
+            return request, None
+        resolver = self.config.resolver
+        locator = self._page.locator(request.target).first
+        if resolver is None:
+            await locator.wait_for(state="attached", timeout=self._timeout_ms())
+            return request, None
+        probe_ms = min(self._timeout_ms(), 3000)
+        try:
+            await locator.wait_for(state="visible", timeout=probe_ms)
+            return request, None
+        except Exception as original:
+            try:
+                healed = await resolver.resolve(self._page, request, int(probe_ms))
+            except Exception as exc:
+                logger.warning("session %s: resolver failed: %s", self.session_id, exc)
+                healed = None
+            if not healed or not isinstance(healed.get("target"), str) or not healed["target"]:
+                raise original
+        healed = {**healed, "original_target": request.target}
+        request = dataclasses.replace(
+            request, target=healed["target"], context={**request.context, "healed": healed}
+        )
+        await self._emit(
+            "action.healed",
+            {"request_id": request.id, "original_target": healed["original_target"], "target": healed["target"],
+             "strategy": healed.get("strategy"), "confidence": healed.get("confidence")},
+            request.secret_values(),
+        )
+        return request, healed
 
     async def _approve(self, request: ActionRequest, decision: Decision) -> None:
         cfg = self.config
