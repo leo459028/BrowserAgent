@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 from .types import SECRET_PLACEHOLDER
 
@@ -62,13 +62,19 @@ class Redactor:
                 out = rule.pattern.sub(rule.replacement, out)
         return out
 
-    def data(self, value: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    def data(self, value: Any, extra_secrets: Sequence[str] = (), keep_keys: Collection[str] = ()) -> Any:
+        """Redact every string in a structure. Values under a key in keep_keys (at any
+        depth) are kept as they are: use it for identifiers and enumerations only."""
         if isinstance(value, str):
             return self.text(value, extra_secrets)
         if isinstance(value, dict):
-            return {k: self.data(v, extra_secrets) for k, v in value.items()}
+            return {
+                k: (v if k in keep_keys and not isinstance(v, (dict, list, tuple)) else
+                    self.data(v, extra_secrets, keep_keys))
+                for k, v in value.items()
+            }
         if isinstance(value, list):
-            return [self.data(v, extra_secrets) for v in value]
+            return [self.data(v, extra_secrets, keep_keys) for v in value]
         if isinstance(value, tuple):
-            return tuple(self.data(v, extra_secrets) for v in value)
+            return tuple(self.data(v, extra_secrets, keep_keys) for v in value)
         return value

@@ -15,7 +15,15 @@ from .types import SessionEvent
 
 logger = logging.getLogger("browser_guard.events")
 
-__all__ = ["EventRecorder", "InMemoryEventSink", "JsonlEventSink"]
+__all__ = ["STRUCTURAL_KEYS", "EventRecorder", "InMemoryEventSink", "JsonlEventSink"]
+
+# Identifiers and enumerations in event payloads. They are never rewritten by literal
+# secret replacement, so a short secret cannot corrupt the audit record.
+STRUCTURAL_KEYS = frozenset({
+    "id", "request_id", "kind", "verdict", "source", "status", "rule_id", "error_type", "artifact_type",
+    "sha256", "content_type", "resource_type", "strategy", "engine", "budget", "action", "main_frame",
+    "approved", "timed_out", "unredacted", "encrypted", "action_level_governed",
+})
 
 
 class InMemoryEventSink:
@@ -77,7 +85,7 @@ class EventRecorder:
             seq=self._seq,
             ts=time.time(),
             type=type,
-            payload=self.redactor.data(payload, extra_secrets),
+            payload=self.redactor.data(payload, extra_secrets, STRUCTURAL_KEYS),
             labels=dict(self.labels),
         )
         try:

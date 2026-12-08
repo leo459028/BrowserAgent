@@ -69,6 +69,9 @@ Executor = Callable[[Page, ActionRequest], Awaitable[Any]]
 _NON_ELEMENT_KINDS = frozenset({"goto", "screenshot"})
 _VALUE_LIMIT = 2000
 _TEXT_LIMIT = 200
+# Values shorter than this are not added to the session-wide secret set (they would turn
+# ordinary words into placeholders). Secret arguments are still hidden in their own request.
+_MIN_SESSION_SECRET = 4
 
 
 @dataclass
@@ -202,7 +205,7 @@ class GovernedSession:
         self._secrets: set[str] = set()
         self._terminal: GuardError | None = None
         self._end_status: str | None = None
-        self._blocked_count = 0
+        self._blocked_count = 0  # main-frame navigations of the session page blocked by the guard
         self._raw_flagged = False
         self._background: set[asyncio.Task] = set()
         self._browser: Any = None
@@ -392,7 +395,12 @@ class GovernedSession:
 
     # ----------------------------------------------------------------- events
 
+    def _remember_secrets(self, values: Any) -> None:
+        self._secrets.update(v for v in values if isinstance(v, str) and len(v) >= _MIN_SESSION_SECRET)
+
     async def _emit(self, type: str, payload: dict, extra_secrets: Sequence[str] = ()) -> Any:
+        if not self.state.action_level_governed:
+            payload = {**payload, "action_level_governed": False}
         async with self._emit_lock:
             return await self._recorder.emit(type, payload, extra_secrets=[*self._secrets, *extra_secrets])
 
@@ -408,9 +416,11 @@ class GovernedSession:
                 if isinstance(result, Exception):
                     logger.warning("session %s: background event failed: %s", self.session_id, result)
 
-    async def _on_blocked(self, url: str, resource_type: str) -> None:
-        self._blocked_count += 1
-        await self._emit("navigation.blocked", {"url": url, "resource_type": resource_type})
+    async def _on_blocked(self, url: str, resource_type: str, frame: Any = None) -> None:
+        main_frame = frame is not None and self._page is not None and frame == self._page.main_frame
+        if main_frame:
+            self._blocked_count += 1
+        await self._emit("navigation.blocked", {"url": url, "resource_type": resource_type, "main_frame": main_frame})
 
     # ----------------------------------------------------------------- public API
 
@@ -506,12 +516,18 @@ class GovernedSession:
         for frame in self._page.frames:
             try:
                 values = await frame.evaluate(
-                    "sel => Array.from(document.querySelectorAll(sel)).map(e => e.value).filter(v => v)", selectors
+                    """sel => {
+                        const skip = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color'];
+                        return Array.from(document.querySelectorAll(sel))
+                            .filter(e => !skip.includes((e.getAttribute('type') || '').toLowerCase()))
+                            .map(e => e.value).filter(v => typeof v === 'string' && v);
+                    }""",
+                    selectors,
                 )
             except Exception as exc:  # detached or navigating frame
                 logger.debug("session %s: masked values not read from a frame: %s", self.session_id, exc)
                 continue
-            self._secrets.update(v for v in values or [] if isinstance(v, str) and v)
+            self._remember_secrets(values or [])
 
     async def _jpeg(self) -> bytes:
         return await self._page.screenshot(type="jpeg", quality=65, timeout=self._timeout_ms())
@@ -535,7 +551,7 @@ class GovernedSession:
         await self._drain_background()
         self._raise_if_terminal()
         await self._control_check()
-        self._secrets.update(request.secret_values())
+        self._remember_secrets(request.secret_values())
         working = dataclasses.replace(request, url=self._page.url)
 
         # 1. Request: nothing below runs unless this is recorded.
@@ -567,7 +583,8 @@ class GovernedSession:
             if not navigation_allowed(destination, cfg.allow_domains):
                 await self._emit(
                     "navigation.blocked",
-                    {"url": destination, "resource_type": "document", "request_id": working.id},
+                    {"url": destination, "resource_type": "document", "request_id": working.id,
+                     "main_frame": True},
                 )
                 raise NavigationBlocked(f"navigation to {destination!r} is not allowed", url=destination)
 
@@ -669,8 +686,7 @@ class GovernedSession:
                 await page.mouse.click(x, y)
             elif action == "type":
                 text = str(payload.get("text", ""))
-                if text:
-                    self._secrets.add(text)
+                self._remember_secrets([text])
                 record.update(text=SECRET_PLACEHOLDER, text_length=len(text))
                 await page.keyboard.type(text)
             elif action == "press":

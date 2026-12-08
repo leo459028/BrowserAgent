@@ -58,3 +58,13 @@ async def test_local_artifact_store_rejects_paths_outside_base(tmp_path):
 def test_allow_domains_must_be_a_list_not_a_string():
     with pytest.raises(TypeError):
         SessionConfig(allow_domains="localhost")
+
+async def test_events_after_raw_access_carry_action_level_governed_false(make_session, site):
+    gs = await make_session()
+    await gs.goto(site.allowed + "/index.html")
+    gs.raw_page()
+    await gs.click("#go")
+    evs = events(gs)
+    start = next(i for i, e in enumerate(evs) if e.type == "raw.accessed")
+    assert all("action_level_governed" not in e.payload for e in evs[:start])
+    assert all(e.payload.get("action_level_governed") is False for e in evs[start:])

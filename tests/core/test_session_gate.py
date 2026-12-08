@@ -171,3 +171,42 @@ async def test_goto_that_redirects_off_the_allowlist_raises_navigation_blocked(m
     with pytest.raises(NavigationBlocked):
         await gs.goto(site.allowed + "/redirect-out")
     assert site.blocked_hits() == before and "navigation.blocked" in types_of(gs)
+
+async def test_blocked_third_party_iframe_does_not_fail_goto(make_session, site):
+    gs = await make_session()
+    result = await gs.goto(site.allowed + "/framed.html")
+    blocked = [e for e in events(gs) if e.type == "navigation.blocked"]
+    assert result.kind == "goto" and gs.state.action_count == 1 and "action.failed" not in types_of(gs)
+    assert blocked and blocked[0].payload["main_frame"] is False
+
+
+@pytest.mark.all_engines
+async def test_goto_follows_an_allowed_redirect(make_session, site, engine):
+    gs = await make_session(action_timeout_seconds=10)
+    await gs.goto(site.allowed + "/redirect-in")
+    assert await gs.raw_page().get_by_role("heading", name="Page Two").count() == 1
+    expected = "/redirect-in" if engine == "webkit" else "/page2.html"  # see test_guards
+    assert gs.state.url.endswith(expected) and "navigation.blocked" not in types_of(gs)
+
+
+async def test_malformed_goto_url_is_navigation_blocked(make_session):
+    gs = await make_session()
+    with pytest.raises(NavigationBlocked):
+        await gs.goto("http://[bad/x")
+
+
+async def test_short_human_text_does_not_corrupt_structural_event_fields(make_session, site):
+    from browser_guard import ControlCommand
+    from browser_guard.control import InProcessControlChannel
+
+    ch = InProcessControlChannel()
+    gs = await make_session(control=ch)
+    await gs.goto(site.allowed + "/index.html")
+    for command in [ControlCommand("pause"), ControlCommand("human_action", {"action": "type", "text": "a"}),
+                    ControlCommand("resume")]:
+        await ch.send(gs.session_id, command)
+    await gs.click("#go")
+    requested = [e for e in events(gs) if e.type == "action.requested"][-1].payload["request"]
+    decided = [e for e in events(gs) if e.type == "action.decided"][-1].payload
+    assert (requested["source"], requested["kind"], decided["verdict"]) == ("api", "click", "allow")
+    assert "[SECRET]" not in requested["url"]

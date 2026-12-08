@@ -52,9 +52,21 @@ def _make_handler(blocked_origin: str, hits: list):
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             hits.append((self.headers.get("Host", ""), path))
-            if path == "/redirect-out":
+            blocked_hostport = blocked_origin.split("//", 1)[-1]
+            allowed_hostport = "localhost:" + blocked_hostport.rsplit(":", 1)[-1]
+            redirects = {
+                "/redirect-out": f"{blocked_origin}/page2.html",
+                "/redirect-in": "/page2.html",
+                # Parser differentials: Python's urljoin sees host localhost, a browser
+                # (WHATWG URL parsing) sees 127.0.0.1.
+                "/trick-backslash": "/\\" + blocked_hostport + "/page2.html",
+                "/trick-userinfo": f"http://{blocked_hostport}\\@{allowed_hostport}/page2.html",
+                "/trick-tab": "/\t/" + blocked_hostport + "/page2.html",
+                "/trick-malformed": "http://[bad/page2.html",
+            }
+            if path in redirects:
                 self.send_response(302)
-                self.send_header("Location", f"{blocked_origin}/page2.html")
+                self.send_header("Location", redirects[path])
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return

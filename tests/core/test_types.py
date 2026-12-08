@@ -17,3 +17,19 @@ def test_observation_is_always_untrusted():
 def test_event_serialises_to_one_json_line():
     line = SessionEvent("s", 1, 1.0, "session.started", {"a": 1}, {"attempt": "1"}).to_json()
     assert "\n" not in line and json.loads(line)["seq"] == 1
+
+def test_spec_headline_imports_work():
+    from browser_guard import (  # noqa: F401
+        CallbackApprovalGate,
+        GovernedSession,
+        InMemoryEventSink,
+        JsonlEventSink,
+        LocalArtifactStore,
+        LocalBrowserProvider,
+        LocalKmsProvider,
+        Redactor,
+        Rule,
+        RulePolicy,
+        SessionConfig,
+        SessionVault,
+    )

@@ -4,7 +4,7 @@ import pytest
 
 from tests.core.conftest import assert_never_reached_blocked_host
 from browser_guard.browser import LocalBrowserProvider, RemoteBrowserProvider
-from browser_guard.guards import CONTEXT_DEFAULTS, install_dlp_mask, install_network_guard
+from browser_guard.guards import CONTEXT_DEFAULTS, install_dlp_mask, install_network_guard, navigation_allowed
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def blocked():
 async def _guarded_context(browser, site, blocked, subresources="any"):
     ctx = await browser.new_context(**CONTEXT_DEFAULTS)
 
-    async def on_blocked(url, resource_type):
+    async def on_blocked(url, resource_type, frame=None):
         blocked.append((url, resource_type))
 
     await install_network_guard(ctx, site.allow_domains, subresources, on_blocked)
@@ -136,3 +136,33 @@ def test_remote_provider_requires_exactly_one_endpoint():
         RemoteBrowserProvider()
     with pytest.raises(ValueError):
         RemoteBrowserProvider(ws_endpoint="ws://a", cdp_endpoint="http://b")
+
+@pytest.mark.all_engines
+async def test_allowed_redirect_is_followed(ctx, site, blocked, engine):
+    page = await ctx.new_page()
+    await page.goto(site.allowed + "/redirect-in")
+    assert await page.get_by_role("heading", name="Page Two").count() == 1 and blocked == []
+    # Playwright's WebKit cannot fulfil a redirect, so the guard follows the chain itself
+    # and the document keeps the original URL there.
+    expected = "/redirect-in" if engine == "webkit" else "/page2.html"
+    assert page.url.endswith(expected) and urlparse(page.url).hostname == "localhost"
+
+
+@pytest.mark.all_engines
+@pytest.mark.parametrize("path", ["/trick-backslash", "/trick-userinfo", "/trick-tab", "/trick-malformed"])
+async def test_redirect_location_parser_differentials_cannot_leave_the_allowlist(ctx, site, blocked, path):
+    page = await ctx.new_page()
+    await page.goto(site.allowed + "/index.html")
+    before = site.blocked_hits()
+    try:
+        await page.goto(site.allowed + path, timeout=10000)
+    except Exception:
+        pass  # a cancelled navigation may be reported as an error
+    await page.wait_for_timeout(300)
+    await assert_never_reached_blocked_host(page, site, before)
+    assert urlparse(page.url).hostname == "localhost" and blocked
+
+
+def test_navigation_allowed_rejects_malformed_urls():
+    for url in ["http://[bad/x", "http://a b.com/", "http://localhost:99999/"]:
+        assert navigation_allowed(url, ["*"]) is False

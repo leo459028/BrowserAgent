@@ -42,3 +42,12 @@ async def test_masked_field_values_never_reach_observations_or_html(make_session
     html = (await gs.config.artifact_store.read((await gs.capture_html()).uri)).decode()
     for value in ["typed-raw-pw-77", "frame-pw-88"]:
         assert value not in obs.aria_snapshot and value not in html
+
+async def test_checkbox_values_of_masked_selectors_are_not_secrets(make_session, site):
+    gs = await make_session()
+    await gs.goto(site.allowed + "/index.html")
+    await gs.raw_page().evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<label>Save <input type=checkbox name=save_card></label>')"
+    )
+    obs = await gs.observe()
+    assert "[SECRET]" not in obs.aria_snapshot and "Submit order" in obs.aria_snapshot
