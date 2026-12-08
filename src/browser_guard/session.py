@@ -29,6 +29,7 @@ from .errors import (
     NavigationBlocked,
     PolicyDenied,
     SessionAborted,
+    VaultError,
 )
 from .events import EventRecorder, InMemoryEventSink
 from .guards import CONTEXT_DEFAULTS, DEFAULT_MASK_SELECTORS, install_dlp_mask, install_network_guard, navigation_allowed
@@ -44,6 +45,7 @@ from .ports import (
     Policy,
 )
 from .redaction import Redactor
+from .vault import SessionVault
 from .types import (
     SECRET_PLACEHOLDER,
     ActionRequest,
@@ -96,6 +98,8 @@ class SessionConfig:
     pause_timeout_seconds: float = 300.0
     resolver: LocatorResolver | None = None
     on_heal: Literal["allow", "require_approval", "deny"] = "allow"
+    vault: SessionVault | None = None
+    use_session: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.allow_domains, (str, bytes)):
@@ -105,6 +109,10 @@ class SessionConfig:
             raise ValueError("subresources must be 'any' or 'allowlist'")
         if self.audit_failure not in ("block", "warn"):
             raise ValueError("audit_failure must be 'block' or 'warn'")
+        if self.use_session is not None and self.vault is None:
+            raise ValueError("use_session requires a vault")
+        if self.use_session is not None and self.storage_state is not None:
+            raise ValueError("use_session and storage_state cannot both be set")
         if self.on_heal not in ("allow", "require_approval", "deny"):
             raise ValueError("on_heal must be 'allow', 'require_approval' or 'deny'")
 
@@ -203,6 +211,7 @@ class GovernedSession:
         self._video_dir: str | None = None
         self._trace_dir: str | None = None
         self._started_monotonic = time.monotonic()
+        self._loaded_state: dict | None = None
 
     # ----------------------------------------------------------------- lifecycle
 
@@ -262,10 +271,35 @@ class GovernedSession:
             raise
 
     async def _before_start(self) -> None:
-        """Validation hook run before the browser is acquired."""
+        """Load the vault session, if any, before a browser is acquired (fails closed)."""
+        cfg = self.config
+        if cfg.use_session is not None:
+            self._loaded_state = await cfg.vault.load_state(cfg.use_session)  # type: ignore[union-attr]
 
     async def _initial_storage_state(self) -> dict | None:
-        return self.config.storage_state
+        return self._loaded_state if self._loaded_state is not None else self.config.storage_state
+
+    @property
+    def vault(self) -> "_BoundVault":
+        """The configured vault, bound to this session's browser context."""
+        if self.config.vault is None:
+            raise VaultError("no vault configured for this session")
+        return _BoundVault(self)
+
+    async def _save_to_vault(self, name: str) -> dict:
+        async with self._lock:
+            await self._drain_background()
+            self._raise_if_terminal()
+            vault = self.config.vault
+            state = await self._context.storage_state()
+            meta = await vault.save_state(name, state)  # type: ignore[union-attr]
+            await self._emit(
+                "artifact.written",
+                {"artifact_type": "storage_state", "uri": f"vault://{vault.scope}/{name}",  # type: ignore[union-attr]
+                 "sha256": None, "content_type": "application/json", "size_bytes": None,
+                 "unredacted": False, "encrypted": True},
+            )
+            return meta
 
     def _engine_name(self) -> str:
         engine = getattr(self.config.browser, "engine", None)
@@ -830,6 +864,15 @@ class GovernedSession:
             # The original error text carries a secret: do not chain it.
             raise error from None
         raise error from exc
+
+
+class _BoundVault:
+    def __init__(self, session: GovernedSession) -> None:
+        self._session = session
+
+    async def save(self, name: str) -> dict:
+        """Capture the context's storage state and save it, encrypted, under name."""
+        return await self._session._save_to_vault(name)
 
 
 def _truncate(value: Any) -> Any:
