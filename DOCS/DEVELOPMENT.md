@@ -21,7 +21,7 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (44 Modules, 201 Tests Passing)
+## Test Suite Catalog (44 Modules, 226 Tests Passing)
 
 The project includes 44 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`) covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
@@ -51,7 +51,7 @@ The project includes 44 test modules (30 platform modules under `tests/`, 14 `br
 
 ---
 
-## `browser_guard` Core Library Tests (`tests/core`, 96 Tests)
+## `browser_guard` Core Library Tests (`tests/core`, 121 Tests)
 
 The core tests drive real headless browsers against HTML fixtures (`tests/core/fixtures/`) served by a local dual-stack HTTP server started by the test session; they need no Docker and no external network. The site has two host names for one server, `localhost` (allowed) and `127.0.0.1` (blocked), and records every request so tests can prove that nothing reached the blocked host.
 
@@ -74,14 +74,14 @@ python examples/governed_session_demo.py
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
 | `tests/core/test_boundary.py` | Importing `browser_guard` loads none of `browser_agent`, `sqlalchemy`, `fastapi`, `redis`, `confluent_kafka`, `boto3`, `pydantic_settings`. |
-| `tests/core/test_types.py` | `ActionRequest.recorded()` hides secret arguments, observations are untrusted, events serialise to one JSON line. |
+| `tests/core/test_types.py` | `ActionRequest.recorded()` hides secret arguments, observations are untrusted, events serialise to one JSON line, the public names import from `browser_guard`. |
 | `tests/core/test_redaction.py` | Default redaction rules (bearer, API key, card, JWT), literal secret replacement, recursive data redaction. |
 | `tests/core/test_events.py` | Gapless `seq`, labels, redaction before the sink, `audit_failure` block / warn, JSON Lines sink. |
 | `tests/core/test_policy.py` | `host_allowed` (empty denies, `*` allows, subdomains, look-alikes), strictest rule wins, bad regex fails at construction, approval gates. |
-| `tests/core/test_guards.py` | Click-through, redirect and popup to a disallowed host blocked (server log proves no request reached it), allowed navigation passes, DLP mask at first paint in page and iframe, subresource allowlist mode, remote provider endpoint validation. |
-| `tests/core/test_session_gate.py` | Live events with real durations, secret fill absent from events and HTML, secret scrubbed from Playwright errors, blocked schemes and hosts, empty / `*` allowlist, policy deny and policy error, approval granted / denied / timeout, budgets, audit sink failure blocks, concurrent actions serialised, custom kinds, `goto` redirecting off the allowlist. |
-| `tests/core/test_session_lifecycle.py` | Body exception ends the session with `status="error"`, `raw_page()` flagged once with guards still applied, screenshot / video / trace artifacts (trace marked unredacted), recording off by default, artifact path containment. |
-| `tests/core/test_observe.py` | Redacted, untrusted observations; JPEG screenshot; a secret echoed by the page and masked-field values (page and iframe) never reach observations or HTML. |
+| `tests/core/test_guards.py` | Click-through, redirect and popup to a disallowed host blocked (server log proves no request reached it), redirect `Location` parser tricks (backslash, userinfo, tab, malformed) blocked, allowed redirect followed, allowed navigation passes, DLP mask at first paint in page and iframe, subresource allowlist mode, remote provider endpoint validation. |
+| `tests/core/test_session_gate.py` | Live events with real durations, secret fill absent from events and HTML, secret scrubbed from Playwright errors, blocked schemes and hosts, empty / `*` allowlist, policy deny and policy error, approval granted / denied / timeout, budgets, audit sink failure blocks, concurrent actions serialised, custom kinds, `goto` redirecting off the allowlist, blocked third-party iframe does not fail `goto`, allowed redirect followed, malformed URL blocked, a short human-typed secret cannot corrupt structural event fields. |
+| `tests/core/test_session_lifecycle.py` | Body exception ends the session with `status="error"`, `raw_page()` flagged once with guards still applied, screenshot / video / trace artifacts (trace marked unredacted), recording off by default, artifact path containment, `action_level_governed: false` on every event after `raw_page()`. |
+| `tests/core/test_observe.py` | Redacted, untrusted observations; JPEG screenshot; a secret echoed by the page and masked-field values (page and iframe) never reach observations or HTML, checkbox values of masked selectors are not secrets. |
 | `tests/core/test_control.py` | Abort, pause / human click and type / resume, human click cannot leave the allowlist, pause timeout aborts, human action outside a pause ignored, unsupported human action recorded, live frames and frame-sink errors. |
 | `tests/core/test_healing.py` | Missing target healed and recorded, healed target re-evaluated by policy, `on_heal` deny / require_approval, fallback selectors first, no resolver means failure. |
 | `tests/core/test_vault.py` | Round trip and revoke, other scope / other key cannot decrypt, exact 32-byte key and non-empty scope, plaintext entries rejected, no plaintext in storage, reads payloads written by the platform's `kms.py`, file store traversal and round trip, session save and reuse, `use_session` fails closed. |
@@ -91,7 +91,7 @@ python examples/governed_session_demo.py
 ### Using the library
 
 ```python
-from browser_guard.session import GovernedSession, SessionConfig
+from browser_guard import GovernedSession, SessionConfig
 
 async with GovernedSession.open(SessionConfig(allow_domains=["example.com"])) as gs:
     await gs.goto("https://example.com/")

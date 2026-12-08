@@ -241,10 +241,8 @@ python examples/governed_session_demo.py   # prints the recorded event log; exit
 
 ```python
 import asyncio
-from browser_guard import ApprovalOutcome
-from browser_guard.approval import CallbackApprovalGate
-from browser_guard.policy import Rule, RulePolicy
-from browser_guard.session import GovernedSession, SessionConfig
+from browser_guard import (ApprovalOutcome, CallbackApprovalGate, GovernedSession, Rule,
+                           RulePolicy, SessionConfig)
 
 async def approve(request, decision, state):
     return ApprovalOutcome(True, approver="me")
@@ -265,7 +263,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and reports `action_level_governed: false`, while the context-level guards keep applying. See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
+`gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and every later event carries `action_level_governed: false`, while the context-level guards keep applying to browser navigations (not to `page.request` API calls or WebSockets). See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
 
 > **Status:** Phase 1 (the standalone core) is delivered. The platform worker does **not** run on `browser_guard` yet; that is Phase 2. The core's public API is unstable until then.
 
@@ -273,7 +271,7 @@ asyncio.run(main())
 
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **44 modules and 201 tests** (including 14 `browser_guard` core modules with 96 tests under `tests/core/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering and the governed session core:
+BrowserAgent includes a comprehensive automated test suite consisting of **44 modules and 226 tests** (including 14 `browser_guard` core modules with 121 tests under `tests/core/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering and the governed session core:
 
 ```bash
 # Execute full test suite

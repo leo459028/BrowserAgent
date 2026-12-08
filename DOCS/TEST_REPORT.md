@@ -12,22 +12,22 @@ Host: Windows 10 Pro, Python 3.11.9, Playwright 1.62.0 (Chromium, Firefox 153.0 
 ```powershell
 pytest tests/core -q
 ```
-**Output**:
+**Output** (final run, after the review fix pass):
 ```text
-........................................................................ [ 75%]
-........................                                                 [100%]
-96 passed in 195.85s (0:03:15)
+........................................................................ [ 59%]
+.................................................                        [100%]
+121 passed in 254.05s (0:04:14)
 ```
 Per engine (same code, filtered runs):
 
 | Selection | Command | Result |
 | :--- | :--- | :--- |
-| Chromium-parametrised tests | `pytest tests/core -q -k chromium` | `43 passed, 53 deselected` |
-| Firefox (`all_engines` tests) | `pytest tests/core -q -m all_engines -k firefox` | `8 passed, 88 deselected` |
-| WebKit (`all_engines` tests) | `pytest tests/core -q -m all_engines -k webkit` | `8 passed, 88 deselected` |
-| Browser-free unit tests | (remainder) | 37 |
+| Chromium-parametrised tests | `pytest tests/core -q -k chromium` | `54 passed, 67 deselected` |
+| Firefox (`all_engines` tests) | `pytest tests/core -q -m all_engines -k firefox` | `14 passed, 107 deselected` |
+| WebKit (`all_engines` tests) | `pytest tests/core -q -m all_engines -k webkit` | `14 passed, 107 deselected` |
+| Browser-free unit tests | (remainder) | 39 |
 
-The `all_engines` tests cover click-through, redirect and allowed navigation, DLP mask at first paint in page and iframe, live action events with real durations, redacted observations, masked field values, and pause / human action / resume.
+The `all_engines` tests cover click-through, redirect and allowed navigation, redirect `Location` parser tricks, allowed redirects, DLP mask at first paint in page and iframe, live action events with real durations, redacted observations, masked field values, and pause / human action / resume.
 
 ### Whole suite (platform + core)
 ```powershell
@@ -35,9 +35,9 @@ pytest -q
 ```
 **Output**:
 ```text
-201 passed, 4 warnings in 200.06s (0:03:20)
+226 passed, 4 warnings in 254.27s (0:04:14)
 ```
-**Verdict: 201 passed across 44 modules (30 platform, 14 core), 0 failed.** The 105 platform tests are unchanged and still pass; no existing test file was modified.
+**Verdict: 226 passed across 44 modules (30 platform, 14 core), 0 failed.** The 105 platform tests are unchanged and still pass; no existing test file was modified.
 
 ### Compilation, whitespace, demo
 ```powershell
@@ -56,8 +56,19 @@ Docker Desktop was running (server 29.9.2), but `docker compose up -d --build` f
 - `Locator.aria_snapshot` prints input values in plain text, including password fields. Values of masked fields are now treated as secrets for observations and HTML artifacts.
 - Firefox does not re-run init scripts when a same-origin iframe document reuses the window of its initial `about:blank` document; the DLP mask is now also installed from a window-level `DOMContentLoaded` listener.
 
+### Final whole-branch review and fix pass
+A fresh reviewer read the whole branch. Fixed, each with a test that failed first:
+- **Critical:** a redirect `Location` that Python's parser and the browser read differently (`/\host`, `http://blocked\@allowed/`) let a navigation leave the allowlist on Chromium and Firefox. Locations are now resolved to a canonical absolute URL, ambiguous or malformed values are blocked, and the browser only receives the canonical URL.
+- WebKit could not follow any redirect (`Cannot fulfill with redirect status`); the guard now follows the chain itself there.
+- A blocked third-party iframe made `goto` raise `NavigationBlocked`; only blocked main-frame navigations of the session page do now.
+- A short value (a one-letter human input, a checkbox's `on`) was replaced inside structural event fields (`verdict`, `source`); structural fields are now never rewritten, session-wide secrets need 4+ characters, and checkbox-like inputs are skipped.
+- `from browser_guard import GovernedSession, SessionConfig, RulePolicy` now works; every event after `raw_page()` carries `action_level_governed: false`; malformed URLs raise `NavigationBlocked`.
+Smaller review notes (human `press` keys recorded verbatim, non-string action results not redacted, healing `candidate_text`, exception `__context__`, non-atomic file vault writes and others) are left for a later change.
+
 ### Known limits
 - The platform (`browser_agent`, worker, `/operations`) does not run on `browser_guard` yet (Phase 2).
+- The route guard does not see Playwright API requests made through `raw_page()` (`page.request`) or WebSockets.
+- On WebKit a redirected document keeps its original URL (the guard follows the redirect chain itself).
 - Guard-fulfilled navigations are buffered in full, and Chromium treats a fulfilled document as a public address space, so such pages cannot reach loopback or private-network addresses (Private Network Access).
 - In a Firefox same-origin iframe the mask is applied at `DOMContentLoaded` of that frame rather than before parsing.
 - Playwright traces are unredacted by design and marked `unredacted: true`.

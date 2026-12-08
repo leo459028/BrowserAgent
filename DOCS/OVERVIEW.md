@@ -36,7 +36,7 @@ This platform integrates an API control plane, asynchronous worker fleet, crypto
 | **[ROADMAP.md](./ROADMAP.md)** | Historical milestone evolution and future platform roadmap. |
 | **[DEVELOPMENT.md](./DEVELOPMENT.md)** | Local development environment setup, mock backends, and test suite execution. |
 | **[manual_test.md](./manual_test.md)** | End-to-end Operations Center manual test guide, checklist, and verification scripts. |
-| **[TEST_REPORT.md](./TEST_REPORT.md)** | Verified test execution reports (201 tests across 44 modules, including the `browser_guard` core on three engines), real-browser runs, and Docker benchmarks. |
+| **[TEST_REPORT.md](./TEST_REPORT.md)** | Verified test execution reports (226 tests across 44 modules, including the `browser_guard` core on three engines), real-browser runs, and Docker benchmarks. |
 | **[superpowers/specs/2026-12-08-governed-session-core-design.md](./superpowers/specs/2026-12-08-governed-session-core-design.md)** | Design of the governed session core (`browser_guard`) and the platform migration (Phase 2). |
 | **[superpowers/plans/2026-12-08-browser-guard-core.md](./superpowers/plans/2026-12-08-browser-guard-core.md)** | Implementation plan for Phase 1 (the standalone core library). |
 

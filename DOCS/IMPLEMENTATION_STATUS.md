@@ -41,7 +41,7 @@ Building upon the robust foundation of v1.3 (OIDC SSO, Session KMS Vault, Select
 - [x] **Visual Step Replay (`GET /v1/tasks/{id}/replay`)**: Step navigation tabs with DOM summaries, execution durations, thumbnail links, and backward-compatible timelines.
 - [x] **Dead Letter Queue (DLQ) Governance**: Single replay, bulk replay, and poisonous task quarantine isolation.
 - [x] **Governed Session Core Library (`src/browser_guard/`, Phase 1)**: Infrastructure-free `GovernedSession` with a single action gate (control, budget, policy, approval, execute, record), context-level navigation allowlist (redirect hops and popups included) and DLP init-script mask, live redacted event log (in-memory / JSON Lines), `RulePolicy`, approval gates, redacted untrusted observations, in-process control channel with human takeover and live frames, heuristic locator resolver with policy re-evaluation, AES-256-GCM session vault with exact 32-byte local key, optional OpenTelemetry spans, and `examples/governed_session_demo.py`. The platform does not run on it yet.
-- [x] **Automated Verification Suite**: **201 passed tests across 44 modules** (including 96 core tests on Chromium, Firefox and WebKit) covering unit tests, cryptographic round-trips, integration flows, and real Playwright browser E2E runs.
+- [x] **Automated Verification Suite**: **226 passed tests across 44 modules** (including 121 core tests on Chromium, Firefox and WebKit) covering unit tests, cryptographic round-trips, integration flows, and real Playwright browser E2E runs.
 
 ---
 
