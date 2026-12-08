@@ -1,6 +1,21 @@
-# Operations Runbook (v1.5.0-alpha.1)
+# Operations Runbook (v1.5.0)
 
 This runbook outlines standard operating procedures for deploying, verifying, monitoring, and troubleshooting BrowserAgent across local Docker Compose, Kubernetes, and Helm environments.
+
+Since v1.5.0 the worker executes every task through the `browser_guard` governed session core. Read **Upgrading to v1.5.0** (section 0) before upgrading an existing deployment.
+
+---
+
+## 0. Upgrading to v1.5.0 (Breaking Changes)
+
+- **Empty `ALLOWLIST_DOMAINS` now blocks everything.** Before the upgrade, set the domains your tasks need (subdomains of a listed domain pass), or `*` to allow all hosts explicitly. After the upgrade, `curl /readyz` must show `checks.allowlist.ready: true`.
+- **Re-create vault sessions** that were created under `KMS_PROVIDER=vault` (the old driver used a built-in mock key), under `aws` while AWS was unreachable (same fallback), under a local key that is not exactly 32 bytes (it was padded or truncated), or stored unencrypted. Procedure:
+  1. Set `KMS_MASTER_KEY` to exactly 32 bytes (local) or provide working AWS credentials / `VAULT_ADDR` + `VAULT_TOKEN` with a Transit key named `KMS_KEY_ID`.
+  2. Check `GET /v1/ops/kms/status` returns `status: "active"` and `/readyz` shows `checks.kms.ready: true`.
+  3. In **Session Vault**, press **Refresh**: sessions that no longer decrypt show status `invalid` (`GET /v1/sessions` also returns `invalid_reason`).
+  4. **Revoke** each invalid session (admin), then run the login task again with `metadata.save_session_as` (log in by human takeover, never with credentials in a plan).
+- **A failed step now fails the task.** Scripts that relied on a run "completing" past a missing selector will now see `failed` with `metadata.error`. Such tasks are not retried and do not reach the DLQ.
+- **Steps no longer share one screenshot.** Only a step whose own action produced a screenshot links one; add explicit `screenshot` steps to a plan where evidence is needed.
 
 ---
 
@@ -37,20 +52,16 @@ Open your web browser and navigate to:
 http://127.0.0.1:8000/operations
 ```
 
-Verify the following UI components:
-- **Title Bar**: `Browser Agent v1.4 Operations Center` with backward compatibility notice (`Browser Agent v1.2 Operations Center compatible`).
-- **Header Badges**: `DLP Shield: Active`, `Cluster: Federation Online`, `Platform: K8s/Helm Ready`, `OTLP: Ready`, and `SSO Login with IdP`.
-- **Create Task Card**: Browser Engine selector (`Chromium`, `Firefox`, `WebKit`), DLP protection toggle, and `Dispatch Matrix (3 Engines)` button.
-- **Live Telemetry Stream Card**: Low-latency canvas viewer, `Abort Task` button, and HITL Takeover toolbar (`Pause (Takeover)`, `Resume Task`, `Send Keys`, `Remote Key Input`).
-- **Cross-Browser Matrix Comparison Panel**: Aggregated side-by-side performance, duration deltas, self-healing status, and screenshots.
-- **Zero-Trust Dynamic DLP Status Panel**: Regex rules catalog, Gaussian blur masking toggles, and token redaction metrics.
-- **Multi-Cluster Scheduling Federation Panel**: Regional node heartbeats, leader lease status, and one-click forced re-election.
-- **Scheduled Tasks Card**: Cron schedule manager, active toggles, and `Run Now` triggers.
-- **Session Vault Card**: KMS-encrypted credentials list, `Validate` decryption round-trip, and `Revoke` button.
-- **Priority Queues Telemetry Card**: Real-time depths across `High`, `Queued`, and `Batch` Kafka topics.
-- **Production Alerting Center**: Real-time evaluation of 7 operational reliability rules and manual webhook test dispatch.
-- **Trace Inspector**: Distributed trace hierarchy lookup by Trace ID.
-- **Visual Step Replay**: Step tabs displaying execution timing (ms), DOM summaries, screenshots, and green `Self-Healed ✓` badges.
+Verify the following UI components (labels as rendered by `src/browser_agent/templates/operations.html`):
+- **Title Bar**: `Browser Agent v1.4 Operations Center (維運中心)` and the `SSO Login with IdP` button.
+- **Create Task (建立任務)**: scenario selector (`Normal planner task`, `Fallback planner task`, `SkillHub resolved task`, `SkillHub missing task`, `Redaction metadata task`, `High-risk task`, `Sensitive instruction task`, `Blocked-domain task`), browser engine selector (`Chromium`, `Firefox`, `WebKit (Safari)`), `Enable Zero-Trust DLP Shielding` checkbox, **Create task** and **Fan-out Matrix** buttons. The UI has no caller-plan scenario: submit caller plans through `POST /v1/tasks`.
+- **Recent Tasks (近期任務)** with **Approve selected** (grey while disabled, active when a `pending_approval` task is selected).
+- **Live Screen & Remote Takeover (雙向遠端接管)**: status pills (`STANDBY` / live, `AUTO` / `PAUSED (HITL)`), **Pause & Take Over (HITL)**, **Resume Automation**, **Abort**, the live frame image (click to send a mouse click), the `Type text to send to page...` input and **Send Keys**.
+- **Visual Step Replay & Replay Timeline (可視化步驟回放與時間軸)**: step tabs with duration (ms), DOM summary, screenshot (screenshot steps only), `⚡ Healed` badge on healed steps, and the `Full WebM Video Recording (Playwright)` player.
+- **Cross-Browser Matrix Execution (跨瀏覽器矩陣執行)**, **Zero-Trust DLP Security (資料防洩中樞)**, **Cluster Federation & HA Topology (同盟拓撲)** with **Re-elect**.
+- **Scheduled Tasks (Cron Engine)**: **Create Schedule**, **Evaluate Due**, per-row **Run Now** and **Pause** / **Resume**.
+- **Session Vault (Storage State)**: **Refresh**, per-row **Validate** and **Revoke**; status `valid`, `revoked` or `invalid`.
+- **Queues & Worker Pools**, **Production Alerting Center** (**Refresh**, **Test Dispatch**), **Observability** with the **Trace Inspector** (`Enter Trace ID...`, **Lookup**), **Reliability / DLQ** (**Refresh DLQ**, **Bulk DLQ replay**).
 
 ---
 
@@ -112,12 +123,12 @@ helm template browser-agent deploy/helm/browser-agent
 ## 5. End-to-End Task Lifecycle & Video Replay
 
 1. In `/operations`, go to **`Create Task`**, select `Normal planner task`, and click **`Create task`**.
-2. The task enters `pending_approval`. Select the task from the **`Recent Tasks`** list.
+2. The task enters `pending_approval` (every accepted task does, including low risk). Select the task from the **`Recent Tasks`** list.
 3. The **`Approve selected`** button switches to active bright green. Click to approve.
-4. The assigned worker consumes the task, launches Playwright, and executes the navigation flow. Status transitions to `completed`.
-5. Under **`Visual Step Replay`**, click individual step tabs to inspect duration (ms), DOM summaries, and screenshot thumbnails. If self-healing occurred, steps display a green `Self-Healed ✓` badge.
-6. The **`Execution Video Recording`** card loads the full-session WebM video recording for playback.
-7. Copy the task's Trace ID and paste it into the **`Trace Inspector`** to explore the hierarchical span tree.
+4. The worker consumes the task and runs it through a `GovernedSession`. Status shows `executing`, then `completed` (or `review` when the evaluation does not pass).
+5. Under **`Visual Step Replay`**, click individual step tabs to inspect measured duration (ms), DOM summaries, and the screenshot (only on the step that took it). Healed steps display a `⚡ Healed` badge.
+6. The **`Full WebM Video Recording`** player loads the full-session WebM video recording for playback.
+7. Copy the task's Trace ID and paste it into the **`Trace Inspector`** to explore the hierarchical span tree (one `browser.step:<action>` span per step).
 
 ---
 
@@ -128,36 +139,38 @@ helm template browser-agent deploy/helm/browser-agent
 2. Select the schedule and click **`Run Now`** to trigger immediate task dispatch.
 
 ### Session Vault
-1. Under **`Session Vault`**, click **`Refresh Sessions`** to review encrypted `storage_state` credentials.
-2. Click **`Validate`** to execute a real-time KMS decryption round-trip and verify AAD tenant integrity.
-3. Click **`Revoke`** to mark a compromised or obsolete session as revoked.
+1. Under **`Session Vault`**, click **`Refresh`** to review encrypted `storage_state` credentials. A session that no longer decrypts is listed as `invalid` (`invalid_reason` in `GET /v1/sessions`).
+2. Click **`Validate`** to execute a real KMS decryption round-trip (`POST /v1/sessions/{name}/validate`) and verify AAD tenant integrity.
+3. Click **`Revoke`** (admin) to mark a compromised or obsolete session as revoked. A later task with `use_session` naming it ends `failed` (`VaultError`).
 
 ---
 
 ## 7. Operational Drills: HITL, Matrix & Federation
 
 ### Bidirectional Remote Takeover (HITL) Drill
-1. While a task is executing, click orange **`Pause (Takeover)`** (`POST /v1/tasks/{id}/pause`).
-2. Verify status updates to **`PAUSED (TAKEOVER)`** and automated execution halts.
-3. Click on the live stream canvas to inject a click (`POST /v1/tasks/{id}/interact` with `action: click`).
-4. Enter text in `Remote Key Input` and click **`Send Keys`** to inject typing (`action: type`).
-5. Click **`Resume Task`** (`POST /v1/tasks/{id}/resume`) to resume autonomous execution. Verify intervention duration is audited.
+1. While a task is executing, click **`Pause & Take Over (HITL)`** (`POST /v1/tasks/{id}/pause`).
+2. Verify the takeover pill shows **`PAUSED (HITL)`**; the session pauses at the start of its next step (a running action, including a long `wait`, is not interrupted) and keeps sending one live frame per second.
+3. Click on the live frame to inject a click (`POST /v1/tasks/{id}/interact` with `action: click`).
+4. Enter text in the `Type text to send to page...` input and click **`Send Keys`** to inject typing (`action: type`).
+5. Click **`Resume Automation`** (`POST /v1/tasks/{id}/resume`). Verify `guard.control.resumed` (with `duration_seconds`) and `guard.human.action` appear in the audit timeline.
+6. A pause not resumed within `REMOTE_TAKEOVER_TIMEOUT_SECONDS` (default 300) aborts the task.
+7. If Pause returns `503 control channel unavailable`, Redis is unreachable: see section 9.
 
 ### Cross-Browser Matrix Execution Drill
-1. In `Create Task`, click **`Dispatch Matrix (3 Engines)`** (`POST /v1/tasks/matrix`).
+1. In `Create Task`, click **`Fan-out Matrix`** (`POST /v1/tasks/matrix`).
 2. Approve the generated tasks.
-3. In the **`Cross-Browser Matrix Comparison`** panel, review aggregated execution times, verdicts, self-healing triggers, and rendering differences across Chromium, Firefox, and WebKit.
+3. In the **`Cross-Browser Matrix Execution`** panel, review aggregated execution times, verdicts, self-healing triggers, and rendering differences across Chromium, Firefox, and WebKit.
 
 ### Multi-Cluster Federation Failover Drill
-1. In the **`Multi-Cluster Scheduling Federation Topology`** panel, observe node heartbeats and the designated Leader node.
-2. Click **`Force Re-election`** next to a standby node (`POST /v1/ops/federation/re-election`).
-3. Verify leadership lease migrations immediately to the standby node without downtime.
+1. In the **`Cluster Federation & HA Topology`** panel, observe node heartbeats and the designated Leader node.
+2. Click **`Re-elect`** (`POST /v1/ops/federation/re-election`, admin).
+3. Verify the leader flag moves to the target node. Federation state lives in the API process memory (`ClusterFederationManager`, lease TTL `FEDERATION_LEASE_TTL_SECONDS`, default 30 s); there is no Redis lease, so each API replica has its own view.
 
 ---
 
 ## 8. Dead Letter Queue (DLQ) Remediation
 
-- Query DLQ: Inspect failed tasks via `GET /v1/dlq/tasks`.
+- Query DLQ: Inspect failed tasks via `GET /v1/dlq/tasks`. Only infrastructure failures (browser crash, audit store unavailable, unexpected exceptions) after `MAX_TASK_RETRIES` attempts are here; a deterministic step failure is not.
 - Replay: Replay an individual task via `POST /v1/dlq/tasks/{id}/replay` or bulk replay via `POST /v1/dlq/tasks/bulk-replay`.
 - Quarantine: Isolate poisonous payloads:
   ```bash
@@ -176,6 +189,24 @@ If containers experience `NodeExists` or Zookeeper session timeout issues during
 ```bash
 docker compose restart zookeeper kafka api worker
 ```
+
+### Reading a Failed Task (no retry, no DLQ)
+A task that ends `failed` without a DLQ entry failed deterministically on its first attempt:
+1. `GET /v1/tasks/{id}`: `metadata.error` = `{"type", "message", "step_no"}` (e.g., `ActionFailed` for a selector that does not exist, `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`) and `metadata.evaluation` with score 0.
+2. **Visual Step Replay**: the failing step is marked failed with its `error_message`; steps after it stay `created`. The `html` artifact holds the page at the failure.
+3. **Audit Timeline**: `guard.action.failed` (or `guard.navigation.blocked` / `guard.action.decided` with `verdict: deny`) carries the redacted error and `step_no`.
+4. Fix the plan or the page and submit a new task; replaying from the DLQ does not apply.
+
+### Task Stuck in `executing` After a Worker Crash
+A worker that dies mid-task (OOM kill, node loss) leaves the task in `executing`; nothing re-queues it in v1.5.0 (known limit).
+1. Confirm no worker holds it: the task lock expires after `TASK_LOCK_TTL_SECONDS` once the heartbeat stops; check worker logs for the task id.
+2. Submit a new task with the same payload (or replay it from the DLQ if it was published there). A retry or replay runs the plan again **from step 1**, so plans must be safe to repeat.
+
+### Redis Down: Control Routes Return `503`
+With `RELIABILITY_STORE=redis`, Pause, Resume, Interact, Abort and live-frame return `503 control channel unavailable` and the live-stream WebSocket closes with code `1011` while Redis is unreachable. A running task's control check also fails (`ControlUnavailable`); that is an infrastructure error, so the attempt is retried up to `MAX_TASK_RETRIES` and then sent to the DLQ (replay it after Redis is back). Restore Redis (`docker compose restart redis`), then retry the command. Commands queued in `ba:control:{task_id}` expire after one hour.
+
+### KMS Unavailable
+`GET /v1/ops/kms/status` shows `status: "unavailable"` with `error`. Tasks with `save_session_as` / `use_session` fail with `VaultError` until it is fixed; there is no fallback key.
 
 ### Full Automated Verification Suite
 ```bash

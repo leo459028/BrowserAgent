@@ -23,9 +23,9 @@
 
 Autonomous browser agents possess immense potential for automating repetitive web workflows—such as inspecting partner portals, auditing SaaS dashboards, extracting regulated reports, and performing production smoke tests. However, deploying unconstrained AI agents in enterprise environments introduces critical risks: **prompt injection vulnerabilities, unauthorized high-risk actions, unmasked credential leakage, and silent execution failures**.
 
-**BrowserAgent (v1.5.0-alpha.1, pre-release)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
+**BrowserAgent (v1.5.0)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
 
-Every browser action is governed, audited, observable, and instantly interruptible by human operators.
+Every browser action is governed, audited, observable, and instantly interruptible by human operators. Since v1.5.0 the worker executes every task through the `browser_guard` core (`GovernedSession`): the same allowlist, DLP, control channel, self-healing and Session Vault code paths run in the platform and in the standalone library.
 
 ---
 
@@ -49,23 +49,29 @@ High-risk operations and complex validation barriers (such as CAPTCHAs, 2FA chal
 - Remotely interact with the browser canvas via mouse clicks and keyboard typing.
 - Safely resume automation (`POST /v1/tasks/{id}/resume`) once the barrier is cleared, with every second of human intervention recorded in audit trails.
 
+Commands travel through a Redis control channel (`ba:control:{task_id}`) to the worker's `GovernedSession`, so API and worker may run in different containers. If Redis is unreachable, the control routes answer `503 control channel unavailable`. A pause that is not resumed within `REMOTE_TAKEOVER_TIMEOUT_SECONDS` aborts the task.
+
 ### 2. Zero-Trust Dynamic Data Loss Prevention (DLP)
 Prevents sensitive enterprise data from leaking into execution artifacts, screenshots, logs, or external models:
-- **Pixel-Level Blurring**: Automatically injects dynamic CSS Gaussian blur masks (`filter: blur(8px)`) into password fields and confidential DOM nodes before rendering screenshots or video frames.
-- **Regex Secret Redaction**: Automatically scrubs Bearer Tokens, API keys, private keys, and session cookies from task metadata, audit logs, and downloaded artifacts.
+- **Pixel-Level Blurring**: A context-level init script injects CSS blur masks (`filter: blur(8px)`) on password fields and `DEFAULT_MASK_SELECTORS` before first paint, so screenshots, video and live frames never show them.
+- **Regex Secret Redaction**: Every `browser_guard` event (and so every `guard.*` audit row) is redacted for Bearer tokens, API keys and secrets; values typed with `secret=True` are never recorded.
 
 ### 3. Cryptographic Session Vault (KMS Envelope Encryption)
 Eliminates cleartext credential storage for authenticated browser sessions. Browser storage states (`cookies`, `localStorage`, `sessionStorage`) are encrypted at rest using AES-256-GCM envelope encryption backed by:
-- **Local Keystore** (AES-256 Master Key)
+- **Local Keystore** (`KMS_MASTER_KEY`, exactly 32 bytes)
 - **AWS KMS** (`kms:GenerateDataKey`, `kms:Decrypt`)
-- **HashiCorp Vault** (Transit Secrets Engine)
+- **HashiCorp Vault** (Transit Secrets Engine: `transit/datakey/plaintext/{key}` and `transit/decrypt/{key}`)
 - Enforces strict tenant isolation using `tenant_id` as Additional Authenticated Data (AAD) to prevent cross-tenant token substitution.
+- **Fails closed**: providers have no fallback key. Any KMS failure raises `KmsError`; unencrypted (plaintext) sessions are rejected.
 
 ### 4. Cross-Browser Matrix Execution Engine
 Natively supports concurrent execution across **Chromium**, **Firefox**, and **WebKit** (`POST /v1/tasks/matrix`). Aggregates cross-engine verdicts, duration deltas, rendering screenshots, and self-healing events in a single unified comparison view.
 
 ### 5. Deterministic Heuristic Self-Healing
-Websites change dynamically. Rather than calling external, unconstrained, high-latency vision LLMs that could introduce unpredictability, BrowserAgent implements a local multi-tier heuristic cascade (semantic roles, text content, and DOM structural similarity) to recover broken selectors deterministically and safely.
+Websites change dynamically. Rather than calling external, unconstrained, high-latency vision LLMs that could introduce unpredictability, BrowserAgent implements a local multi-tier heuristic cascade (semantic roles, text content, and DOM structural similarity) to recover broken selectors deterministically and safely. The acceptance threshold is `SELF_HEALING_THRESHOLD` (default `0.65`).
+
+### 6. Caller-Supplied Plans
+`POST /v1/tasks` accepts `metadata.plan`, a list of steps (`goto`, `click`, `fill`, `press`, `wait`, `extract_text`, `screenshot`). The plan is validated at submission (`422` with every error), every `goto` URL must pass the allowlist, and the worker executes it step by step with no planner fallback. Plans are stored in plaintext: never put credentials in a plan.
 
 ---
 
@@ -101,6 +107,7 @@ BrowserAgent is built upon a decoupled, event-driven microservices architecture 
                    v
 +-----------------------------------------------------------------------------------------------+
 |                                    WORKER EXECUTION FLEET                                     |
+|  - browser_guard GovernedSession per task (allowlist, DLP, control, vault, healing)           |
 |  - Playwright Multi-Engine Runner (Chromium / Firefox / WebKit)                               |
 |  - Zero-Trust Dynamic DLP Masking & Regex Redaction                                           |
 |  - Heuristic DOM Selector Self-Healing Cascade                                                |
@@ -215,6 +222,32 @@ curl -X POST http://localhost:8000/v1/tasks \
   }'
 ```
 
+Every accepted task enters `pending_approval`; an `approver` or `admin` approves it with `POST /v1/tasks/{id}/approve`.
+
+### 2b. Submit a Task with a Caller-Supplied Plan
+```bash
+curl -X POST http://localhost:8000/v1/tasks \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "Five-step plan",
+    "instructions": "Open example.com and capture it.",
+    "risk_level": "low",
+    "metadata": {
+      "domains": ["example.com"],
+      "plan": [
+        {"action": "goto", "url": "https://example.com"},
+        {"action": "wait", "ms": 500},
+        {"action": "extract_text", "target": "h1"},
+        {"action": "screenshot"},
+        {"action": "wait", "ms": 200}
+      ]
+    }
+  }'
+```
+
+An invalid plan returns `422` with `{"detail": {"message": "invalid plan", "errors": [{"step_no", "action", "message"}]}}`.
+
 ### 3. Dispatch a Multi-Browser Matrix Task
 ```bash
 curl -X POST http://localhost:8000/v1/tasks/matrix \
@@ -268,13 +301,22 @@ asyncio.run(main())
 
 `gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and every later event carries `action_level_governed: false`, while the context-level guards keep applying to browser navigations (not to `page.request` API calls or WebSockets). See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
 
-> **Status:** Phase 1 (the standalone core) is delivered. The platform worker does **not** run on `browser_guard` yet; that is Phase 2. The core's public API is unstable until then.
+> **Status (v1.5.0):** Phase 1 (the standalone core) and Phase 2 (the platform worker runs on `browser_guard`) are delivered.
+
+---
+
+## Breaking Changes in v1.5.0
+
+- **Empty `ALLOWLIST_DOMAINS` now blocks everything.** Set the domains you need, or `*` to allow all hosts explicitly. `/readyz` reports `checks.allowlist.ready: false` and status `degraded` when it is empty.
+- **Vault sessions must be re-created** if they were created under `KMS_PROVIDER=vault`, under `aws` while AWS was unreachable, under a local key that is not exactly 32 bytes, or stored unencrypted. Such sessions no longer decrypt; `GET /v1/sessions` lists them with `status: "invalid"` and an `invalid_reason`.
+- **A failed step now fails the task.** A deterministic failure (selector not found, navigation blocked, policy denial, invalid caller plan, vault error) ends the task `failed` with no retry and no DLQ entry.
+- **Steps no longer share one screenshot.** Each step links only the screenshot its own action produced; most steps have none.
 
 ---
 
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **44 modules and 226 tests** (including 14 `browser_guard` core modules with 121 tests under `tests/core/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering and the governed session core:
+BrowserAgent includes a comprehensive automated test suite consisting of **55 modules and 321 tests** (including 14 `browser_guard` core modules with 126 tests under `tests/core/` and 11 platform-on-core modules with 92 tests under `tests/platform/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering, the governed session core and the worker running on it:
 
 ```bash
 # Execute full test suite
@@ -282,6 +324,9 @@ pytest -q
 
 # Core library tests only (real Chromium, Firefox and WebKit against a local site)
 pytest tests/core -q
+
+# Platform-on-core tests (SQLite; Redis cases need TEST_REDIS_URL)
+pytest tests/platform -q
 
 # Run Python compilation verification
 python -m compileall src tests worker alembic
@@ -327,7 +372,7 @@ For automated GitOps deployment, an ArgoCD application manifest is provided at `
 | **[DOCS/DEVELOPMENT.md](DOCS/DEVELOPMENT.md)** | Local development environment setup, mock backends, and debugging guide |
 | **[DOCS/manual_test.md](DOCS/manual_test.md)** | Step-by-step UI manual testing guide, checklist, and verification scripts |
 | **[DOCS/TEST_REPORT.md](DOCS/TEST_REPORT.md)** | Verified test execution logs, coverage metrics, and platform readiness |
-| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.0-alpha.1) and future v1.5 candidate roadmap |
+| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.0) and future candidate roadmap |
 
 ---
 

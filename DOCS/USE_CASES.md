@@ -26,11 +26,11 @@ This document details verified operational patterns and enterprise use cases for
 - **Context**: Business operations executes a regulated data retrieval task requiring compliance proof.
 - **Workflow**:
   1. Operator selects `Normal planner task` in the Operations Center and submits the task.
-  2. Because the task touches sensitive domains, the policy engine gates it into `pending_approval`.
+  2. Like every task the policy accepts (whatever its risk level), it enters `pending_approval`.
   3. Approver reviews the proposed action plan in the **Task Detail** view.
   4. The **`Approve selected`** button toggles from grey to bright green; the approver clicks to authorize execution.
-  5. The task routes to the Kafka queue and completes execution on an assigned Playwright worker.
-  6. Operator inspects **Visual Step Replay**, browsing step tabs to review execution durations (ms), DOM summaries, and screenshot thumbnails.
+  5. The task routes to the Kafka queue and runs on a worker through a `browser_guard` governed session (status `executing`, then `completed`).
+  6. Operator inspects **Visual Step Replay**, browsing step tabs to review measured durations (ms), DOM summaries, and the screenshot on the step that took it.
 
 ---
 
@@ -47,7 +47,7 @@ This document details verified operational patterns and enterprise use cases for
 - **Context**: Downstream network interruption causes transient task failures.
 - **Workflow**:
   1. Operator inspects failed tasks via `GET /v1/dlq/tasks`.
-  2. Initiates bulk recovery by clicking **`Bulk DLQ Replay`** or calling `POST /v1/dlq/tasks/bulk-replay`.
+  2. Initiates bulk recovery by clicking **`Bulk DLQ replay`** or calling `POST /v1/dlq/tasks/bulk-replay`.
   3. For tasks failing due to permanent fatal conditions (poison payloads), the operator triggers `POST /v1/dlq/tasks/{id}/quarantine`.
   4. Quarantined tasks are excluded from bulk replay flows and logged with `task.dlq_quarantined` audit entries.
 
@@ -84,10 +84,10 @@ This document details verified operational patterns and enterprise use cases for
 ## 9. Session Vault KMS Envelope Encryption & Credential Governance
 - **Context**: Secure reuse of authenticated browser sessions without storing cleartext passwords or cookies.
 - **Workflow**:
-  1. Upon successful login, Playwright serializes cookies and local storage tokens into an encrypted `storage_state`.
-  2. Envelope encryption encrypts the payload using AES-256-GCM with a transient DEK, protected by KMS (Local, AWS KMS, or HashiCorp Vault) and bound to `tenant_id` via AAD.
-  3. Subsequent inspection tasks automatically reuse the session, avoiding repetitive 2FA challenges.
-  4. Operators run `GET /v1/sessions/{name}/validate` to verify KMS integrity, or click **`Revoke`** (`DELETE /v1/sessions/{name}`) to immediately invalidate compromised credentials.
+  1. A login task with `metadata.save_session_as` completes; the session vault serializes cookies and local storage tokens into an encrypted `storage_state`.
+  2. Envelope encryption encrypts the payload using AES-256-GCM with a transient DEK, protected by KMS (Local, AWS KMS, or HashiCorp Vault Transit; no fallback keys) and bound to `tenant_id` via AAD.
+  3. Later inspection tasks set `metadata.use_session` and open their browser context with the saved state, avoiding repetitive 2FA challenges.
+  4. Operators run `POST /v1/sessions/{name}/validate` (**Validate**) to verify KMS integrity, or click **`Revoke`** (`DELETE /v1/sessions/{name}`) to immediately invalidate compromised credentials. A task using a revoked session ends `failed`.
 
 ---
 
@@ -121,7 +121,7 @@ This document details verified operational patterns and enterprise use cases for
 ## 13. Enterprise OIDC SSO Authorization Code Flow
 - **Context**: Single Sign-On (SSO) login with enterprise identity providers (Keycloak, Okta, Azure AD).
 - **Workflow**:
-  1. Operator clicks **`SSO Login (OIDC)`** on `/operations`.
+  1. Operator clicks **`SSO Login with IdP`** on `/operations`.
   2. The browser initiates PKCE Authorization Code Flow, redirecting to the enterprise IdP with a SHA-256 code challenge and random CSRF state.
   3. Upon successful login, the callback exchanges codes for tokens and sets an HttpOnly, SameSite=Strict `ba_session` cookie.
 
@@ -139,9 +139,9 @@ This document details verified operational patterns and enterprise use cases for
 ## 15. Real-Time Telemetry Broadcasting & Online Abort
 - **Context**: Operator observes misbehaving or looping automation tasks.
 - **Workflow**:
-  1. Operator opens the live stream canvas (`WS /v1/tasks/{id}/live-stream`) streaming frames at 2 FPS.
-  2. If the agent enters an unexpected page or loop, operator clicks **`Abort Task`** (`POST /v1/tasks/{id}/abort`).
-  3. Worker intercepts the abort flag before the next step, safely closing Playwright contexts and marking the task `aborted`.
+  1. Operator selects the executing task; the **Live Screen & Remote Takeover** card streams frames (`WS /v1/tasks/{id}/live-stream`, one frame per action).
+  2. If the agent enters an unexpected page or loop, operator clicks **`Abort`** (`POST /v1/tasks/{id}/abort`).
+  3. The abort command reaches the worker through the control channel; the session applies it at the start of its next step (an action already running, including a `wait`, is not interrupted), closes the context and the task ends `aborted`.
 
 ---
 
@@ -149,37 +149,37 @@ This document details verified operational patterns and enterprise use cases for
 - **Context**: Target website deploys an unexpected frontend UI update, altering element IDs or classes.
 - **Workflow**:
   1. A step fails to locate `button#login-old`.
-  2. The `HeuristicSelfHealingEngine` evaluates semantic attributes (`data-testid`, `aria-label`), visible text similarity, and DOM hierarchy.
-  3. If similarity reaches `0.65`, the engine recovers the selector and completes the step.
-  4. The recovery event is logged as `task.self_healed` and highlighted with a green `Self-Healed ✓` badge in the Operations Center.
+  2. The core `HeuristicLocatorResolver` evaluates semantic attributes (`data-testid`, `aria-label`), visible text similarity, and DOM hierarchy.
+  3. If similarity reaches `SELF_HEALING_THRESHOLD` (default `0.65`), the session re-checks policy for the healed target and completes the step; otherwise the step fails and the task ends `failed`.
+  4. The recovery is audited as `guard.action.healed` and `task.self_healed` and shown with a `⚡ Healed` badge in Visual Step Replay.
 
 ---
 
 ## 17. Bidirectional Remote Takeover (HITL) for CAPTCHA Resolution
 - **Context**: Autonomous agent encounters an interactive Cloudflare Turnstile, hCaptcha, or SMS OTP verification wall.
 - **Workflow**:
-  1. Operator notices the challenge in the live stream and clicks **`Pause (Takeover)`** (`POST /v1/tasks/{id}/pause`).
-  2. The worker halts autonomous execution and enters an interactive poll-wait loop.
-  3. Operator clicks the challenge checkbox directly on the canvas (`action: click`) or enters an SMS verification code into `Remote Key Input` (`action: type`).
-  4. After resolving the barrier, operator clicks **`Resume Task`** (`POST /v1/tasks/{id}/resume`).
-  5. Automation resumes smoothly, with the intervention duration audited under `task.human_intervened = True`.
+  1. Operator notices the challenge in the live stream and clicks **`Pause & Take Over (HITL)`** (`POST /v1/tasks/{id}/pause`).
+  2. The session pauses at the start of its next step (a running action is not interrupted) and keeps sending a live frame every second.
+  3. Operator clicks the challenge checkbox directly on the live frame (`action: click`) or types an SMS verification code into the `Type text to send to page...` input and presses **`Send Keys`** (`action: type`, recorded as `[SECRET]`).
+  4. After resolving the barrier, operator clicks **`Resume Automation`** (`POST /v1/tasks/{id}/resume`).
+  5. Automation resumes, with the intervention duration audited (`guard.control.resumed`) and `task.human_intervened = True`. Without a resume within `REMOTE_TAKEOVER_TIMEOUT_SECONDS` the task is aborted.
 
 ---
 
 ## 18. Cross-Browser Matrix Execution & Layout Verification
 - **Context**: QA engineers verifying checkout flow compatibility across different rendering engines.
 - **Workflow**:
-  1. Engineer clicks **`Dispatch Matrix (3 Engines)`** (`POST /v1/tasks/matrix`).
+  1. Engineer clicks **`Fan-out Matrix`** (`POST /v1/tasks/matrix`).
   2. The system generates three linked tasks sharing a `matrix_id`, dispatched across Chromium, Firefox, and WebKit.
   3. Workers execute the instructions concurrently on distinct browser engines.
-  4. Engineer reviews the **Cross-Browser Matrix Comparison** panel, comparing rendering discrepancies, execution times, and verdicts.
+  4. Engineer reviews the **Cross-Browser Matrix Execution** panel, comparing rendering discrepancies, execution times, and verdicts.
 
 ---
 
 ## 19. Zero-Trust Dynamic DLP (Data Loss Prevention)
 - **Context**: Tasks handling credentials or sensitive tokens must prevent cleartext leakage into screenshots, videos, or external APM spans.
 - **Workflow**:
-  1. Zero-Trust DLP injects CSS Gaussian blur (`filter: blur(8px)`) into `input[type="password"]` and configured secret selectors.
+  1. The governed session installs a CSS blur (`filter: blur(8px)`) as a context init script on `input[type="password"]` and the other `DEFAULT_MASK_SELECTORS`, before first paint, in every page and frame.
   2. Live stream frames, WebM recordings, and screenshots capture blurred pixels at the source.
   3. Regex filters scrub Bearer tokens, OpenAI API keys (`sk-...`), and AWS keys from metadata, replacing them with sanitized placeholders.
 
@@ -188,7 +188,29 @@ This document details verified operational patterns and enterprise use cases for
 ## 20. Multi-Cluster Scheduling Federation Disaster Recovery
 - **Context**: High-availability scheduling across multi-region clusters (e.g., Tokyo Primary and Osaka Standby).
 - **Workflow**:
-  1. The Tokyo leader node periodically renews its distributed Redis lease (every 5s, TTL 15s).
-  2. If the Tokyo cluster experiences network isolation, its heartbeat renewal ceases.
-  3. The Osaka standby node detects lease expiration and automatically promotes itself to Leader, assuming scheduling responsibilities without human intervention.
-  4. SREs can manually trigger leadership migrations via **`Force Re-election`** for maintenance drills.
+  1. The Tokyo leader node sends heartbeats (`POST /v1/ops/federation/heartbeat`, every `FEDERATION_HEARTBEAT_INTERVAL_SECONDS`, default 10 s). The registry and the leader lease live in the API process memory (`ClusterFederationManager`); there is no Redis lease.
+  2. If the Tokyo cluster experiences network isolation, its heartbeats stop.
+  3. Once the leader's last heartbeat is older than `FEDERATION_LEASE_TTL_SECONDS` (default 30 s), the next election check promotes a healthy standby (Osaka).
+  4. SREs can manually trigger leadership migrations via **`Re-elect`** (`POST /v1/ops/federation/re-election`) for maintenance drills.
+
+---
+
+## 21. Caller-Supplied Multi-Step Plan (v1.5.0)
+- **Context**: An integration knows exactly which steps to run and does not want the heuristic planner.
+- **Workflow**:
+  1. The client submits `POST /v1/tasks` with `metadata.plan`, e.g. `goto https://example.com` → `wait 500 ms` → `extract_text h1` → `screenshot` → `wait 200 ms`, and `metadata.domains: ["example.com"]`.
+  2. The API validates the plan (`422` with every error if invalid) and checks each `goto` URL against `ALLOWLIST_DOMAINS` (`blocked`, `plan url not allowlisted`, if outside). The task enters `pending_approval` with `metadata.planner.source = "caller"`.
+  3. After **Approve selected**, the worker runs exactly these steps through the governed session: no planner, no fallback. Step rows appear live with measured durations; only the `screenshot` step links a screenshot; `extract_text` stores its text in the step's `output_data.value`.
+  4. If a step cannot run (e.g., the selector does not exist), the task ends `failed` with `metadata.error.step_no`, no retry and no DLQ entry.
+  5. Plans are stored in plaintext: the plan never contains passwords or tokens (see the next case for logins).
+
+---
+
+## 22. Login by Human Takeover, Reuse Through the Session Vault (v1.5.0)
+- **Context**: A portal requires a password and 2FA, but credentials must never appear in a plan, metadata or audit log.
+- **Workflow**:
+  1. Submit a login task whose plan opens the login page and then gives an operator time, as several short waits (e.g., `goto https://portal.example.com/login` followed by twelve `wait 5000` steps), with `metadata.save_session_as: "portal-admin"`. Control commands apply at the start of the next step, so short waits let a pause take effect within seconds. Approve it.
+  2. While it runs, the operator presses **Pause & Take Over (HITL)**, clicks the fields on the live frame, types the password and OTP with **Send Keys** (recorded only as `[SECRET]` plus length; password fields are blurred in every frame), then presses **Resume Automation**.
+  3. When the task completes, the session vault encrypts the browser `storage_state` under the configured KMS (no fallback keys) and stores it as a `storage_state` artifact named `portal-admin`.
+  4. Later inspection tasks set `metadata.use_session: "portal-admin"` and start already logged in.
+  5. Operators check it with **Validate** in **Session Vault**; **Revoke** (admin) makes every later task using it end `failed` (`VaultError`). After a KMS change, sessions that no longer decrypt are listed as `invalid` and must be re-created this way.

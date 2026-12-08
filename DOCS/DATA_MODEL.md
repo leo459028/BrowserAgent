@@ -27,13 +27,15 @@ Default Tenant UUID: `00000000-0000-0000-0000-000000000001`
 | `tenant_id` | UUID (FK) | Scoped tenant identifier. |
 | `title` | Text | Human-readable title of the task. |
 | `instructions` | Text | Autonomous natural language instructions for the browser agent. |
-| `status` | Text | Task status (`pending_approval`, `queued`, `running`, `completed`, `failed`, `aborted`). |
+| `status` | Text | Task status (`created`, `pending_approval`, `blocked`, `queued`, `executing`, `completed`, `review`, `failed`, `aborted`). |
 | `risk_level` | Text | Evaluated risk tier (`low`, `medium`, `high`, `critical`). |
 | `priority` | Integer | Priority weighting (`>0` high, `0` default, `<0` batch). |
 | `browser_engine` | Text | Browser engine used for execution: `chromium`, `firefox`, or `webkit`. |
 | `matrix_id` | Text (Nullable) | Correlation identifier linking multi-browser matrix runs. |
 | `human_intervened` | Boolean | Flag indicating whether a human operator paused or interacted with the session. |
-| `dlp_masked` | Boolean | Flag indicating whether Zero-Trust DLP visual blur or token redaction was applied. |
+| `dlp_masked` | Boolean | True when the session ran with DLP mask selectors (set on completion). |
+| `correlation_id` | Text (Nullable) | Request correlation identifier propagated to audits and events. |
+| `started_at` / `completed_at` | DateTime (UTC, Nullable) | Execution start (status `executing`) and terminal timestamps. |
 | `scheduled_task_id` | UUID (FK, Nullable) | Foreign key pointing to the originating Cron schedule if triggered automatically. |
 | `metadata_` | JSON | Complete execution plan, evaluations, DLQ states, and telemetry metadata. |
 | `created_by` | UUID (FK) | Creator actor identifier. |
@@ -45,10 +47,21 @@ Default Tenant UUID: `00000000-0000-0000-0000-000000000001`
 
 ## Cluster Nodes Table (`cluster_nodes`)
 
-Supports multi-cluster scheduling federation topology, heartbeat monitoring, and distributed lease locks:
+Optional persistence for the federation registry. `ClusterFederationManager` keeps the authoritative node state in the API process memory and mirrors it here when a database session is passed (there is no Redis lease). Columns as in `models.ClusterNode`:
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
+| `id` | Text (PK) | Node identifier (e.g., `cluster-node-tokyo-01`). |
+| `region` | Text | Geographic or cloud region label (default `default`). |
+| `is_leader` | Boolean | True if the node currently holds the scheduling leader flag (default `false`). |
+| `status` | Text | Liveness status (default `healthy`). |
+| `last_heartbeat_at` | DateTime (UTC) | Timestamp of the most recent heartbeat. |
+| `active_schedules_count` | Integer | Count of active schedules managed by this node (default `0`). |
+| `metadata` | JSON | Node runtime metrics (mapped as `metadata_`). |
+| `created_at` | DateTime (UTC) | Initial registration timestamp. |
+| `updated_at` | DateTime (UTC) | Timestamp of last node modification. |
+
+--- | :--- | :--- |
 | `id` | UUID (PK) | Unique record identifier. |
 | `node_id` | Text (Unique) | Human-readable cluster node identifier (e.g., `cluster-node-tokyo-01`). |
 | `region` | Text | Geographic or cloud region label (e.g., `ap-northeast-1`). |
@@ -88,18 +101,22 @@ Maintains automated recurring browser inspection schedules:
 Stored in `tasks.metadata_`:
 
 - `policy`: Policy evaluation verdict and reasoning.
-- `planner`: Plan generation version, validation flags, and resolved skill capabilities.
-- `plan`: Detailed browser interaction steps.
+- `planner`: Plan generation metadata: `version`, `valid`, `source` (`caller` for a caller-supplied plan, `heuristic` / `fallback` otherwise), `validation_errors`, `fallback_used`, `fallback_source`, plus resolved skill capabilities.
+- `plan`: Detailed browser interaction steps (caller-supplied plans are stored as given, in plaintext: never put credentials in a plan).
+- `start_url`, `browser_engine`, `record_video`, `record_trace`, `save_session_as`, `use_session`: execution inputs read by the worker.
 - `browser_result`: Final navigation URL, page title, and observation summaries.
 - `evaluation`: Verdict score, evaluation rule results, and safety compliance checks.
-- `reliability`: Idempotency token, retry counters, and DLQ state.
+- `reliability`: Idempotency token, `attempt` (the attempt number of the latest run, set when execution starts), and DLQ state (`reliability.dlq`).
+- `error`: Set when the task fails: `{"type", "message", "step_no"}` (e.g., `ActionFailed`, `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`).
+- `dlp`: Written on completion: `{"enabled": bool, "mask": "context_init_script", "mask_selectors_count": int, "redact_tokens": bool}`.
+- `remote_takeover`: `{"intervened": true, "interventions": [{"operator", "duration_seconds", "resumed_at"}], "human_actions": int}` when an operator paused or acted.
+- `self_healing`: `{"healed_count": int, "details": [...]}` when a selector was healed.
+- `human_intervened`, `dlp_masked`, `matrix_id`: mirrors of the task columns.
 - `video_artifact_id`: Storage artifact reference for full-session WebM video recordings.
 - `trace_context`: `{"trace_id": "...", "span_id": "..."}` for distributed trace correlation.
 - `priority_queue`: Kafka topic destination (`agent.tasks.high`, `queued`, `batch`).
-- `self_healed`: Boolean indicating whether selector self-healing succeeded.
-- `self_healing_events`: Detailed recovery records (`step_index`, `original_selector`, `healed_selector`, `strategy`, `confidence`).
-- `aborted`: Boolean indicating if execution was halted via online cancellation.
-- `aborted_by`: Identity of the actor who initiated the abort.
+- `aborted`: Boolean indicating the execution was halted (operator abort or pause timeout).
+- `abort_reason`: The abort reason recorded by the session.
 
 ### Dead Letter Queue (DLQ) Metadata Example:
 ```json
@@ -127,22 +144,31 @@ Stored in `tasks.metadata_`:
 
 ## Task Steps Table (`task_steps`)
 
-Maintains granular per-step execution outputs for Visual Step Replay:
+Since v1.5.0 the worker creates one row per plan step when execution starts and updates it live from the session's events. Each retry adds a new set of rows; the replay API shows the latest attempt (`latest_attempt_steps`). Row `status` moves `created` → `running` → `completed` / `failed`; `started_at`, `completed_at` and `error_message` are set from the events.
+
+`output_data` contract:
+
+| Key | When | Meaning |
+| :--- | :--- | :--- |
+| `attempt` | always | Attempt number of the run that created the row. |
+| `span_id` | once requested | Span id of the step's `browser.step:<action>` span. |
+| `duration_ms` | completed / failed | Measured duration of the action (Windows clock resolution is ~15.6 ms). |
+| `value` | completed | Action result, e.g., extracted text. |
+| `screenshot_artifact_id` | screenshot step only | The screenshot this step's own action produced; other steps have none. |
+| `dom_summary` | after the step | `URL: <current url>`. |
+| `browser_engine` | after the step | Engine of the session. |
+| `self_healed`, `self_healing` | healed step | `true` and the resolver's healing record. |
+| `error`, `error_type` | failed step | Redacted error text and class. |
 
 ```json
 {
-  "duration_ms": 124.5,
+  "attempt": 1,
   "span_id": "e2a1b3c4d5f67890",
+  "duration_ms": 124.5,
+  "value": null,
   "screenshot_artifact_id": "00000000-0000-0000-0000-000000000099",
-  "dom_summary": "Dashboard Home (url: https://example.com/)",
-  "error": null,
-  "self_healed": true,
-  "healing_details": {
-    "original_selector": "button#submit-old",
-    "healed_selector": "button[data-testid='submit-btn']",
-    "strategy": "semantic_attribute",
-    "confidence": 0.88
-  }
+  "dom_summary": "URL: https://example.com/",
+  "browser_engine": "chromium"
 }
 ```
 
@@ -151,10 +177,13 @@ Maintains granular per-step execution outputs for Visual Step Replay:
 ## Artifact Governance Specification
 
 The `ArtifactStore` handles multi-media payloads:
-1. **Screenshot**: `media_type="screenshot"`, PNG format.
-2. **HTML DOM Snapshot**: `media_type="html"`, raw HTML.
-3. **WebM Video Recording**: `media_type="video"`, `video/webm` MIME type.
-4. **Session Vault Credentials**: `media_type="storage_state"`, `application/json` encrypted storage state.
+1. **Screenshot**: `artifact_type="screenshot"`, linked to its step (`step_id`).
+2. **HTML DOM Snapshot**: `artifact_type="html"`, end-of-run page capture (also once after a deterministic failure).
+3. **WebM Video Recording**: `artifact_type="video"`, `video/webm`.
+4. **Playwright Trace**: `artifact_type="trace"`, `application/zip`, only when `metadata.record_trace` is true. Traces are never redacted (`metadata.unredacted: true`, `redaction.status: "not_applied"`); downloading one requires `operator` or `admin`.
+5. **Session Vault Credentials**: `artifact_type="storage_state"`, encrypted storage state (`.enc`).
+
+Artifact `metadata` written by the worker: `content_type`, `media_type`, `size_bytes`, `backend`, `retention`, `unredacted`, `redaction`, `attempt`.
 
 ### Session Artifact Metadata (KMS Envelope Encryption):
 ```json
@@ -162,18 +191,19 @@ The `ArtifactStore` handles multi-media payloads:
   "session_name": "portal_admin_session",
   "cookies_count": 5,
   "backend": "s3",
-  "status": "valid",
-  "encrypted": true,
-  "kms_provider": "local",
-  "key_id": "session-vault-v1",
-  "algorithm": "AES-256-GCM",
-  "aad_tenant_id": "00000000-0000-0000-0000-000000000001",
-  "encrypted_dek": "b64_encrypted_data_encryption_key_==",
-  "iv": "b64_initialization_vector_==",
-  "tag": "b64_gcm_auth_tag_==",
-  "ciphertext": "b64_aes_gcm_encrypted_payload_=="
+  "encryption": {
+    "encrypted": true,
+    "algorithm": "AES-256-GCM",
+    "kms_provider": "local",
+    "kms_key_id": "local-kek-v1",
+    "encrypted_dek": "b64_encrypted_data_encryption_key_==",
+    "aad_tenant_bound": true,
+    "version": "..."
+  }
 }
 ```
+
+The stored blob is `nonce (12 bytes) + AES-GCM ciphertext`, with the tenant id as AAD. `status` is absent (valid) or `"revoked"` after `DELETE /v1/sessions/{name}`. `GET /v1/sessions` reports `status: "invalid"` with `invalid_reason` for a session that no longer decrypts (not stored). Metadata without `encryption.encrypted: true` is rejected.
 
 ---
 
@@ -184,23 +214,24 @@ The `audit_logs` table records an append-only timeline of operational events:
 | Event Type | Description |
 | :--- | :--- |
 | `task.created` | Automation task submitted. |
-| `task.approved` | Task approved by an authorized approver. |
-| `task.execution_started` | Worker acquired task lock and launched browser. |
-| `task.artifact_written` | Screenshot, HTML, video, or session written to store. |
-| `task.evaluated` | Automated safety and policy checks completed. |
-| `task.completed` | Task successfully finished. |
+| `task.pending_approval` / `task.blocked` | Policy result at submission. |
+| `task.approved` / `task.queued` | Approval and dispatch to a priority topic. |
+| `task.plan_fallback_used` | The planner's plan was invalid and the deterministic fallback was used (never for caller plans). |
+| `task.skill_resolution` | SkillHub capability resolution result. |
+| `task.execution_started` | Worker started a run (`attempt` in the payload). |
+| `guard.<event type>` | Every `browser_guard` session event (v1.5.0), redacted, with `seq`, `session_id`, `attempt`, `correlation_id`, `step_no`. E.g. `guard.session.started`, `guard.action.requested`, `guard.action.decided`, `guard.action.completed`, `guard.action.failed`, `guard.action.healed`, `guard.navigation.blocked`, `guard.control.paused`, `guard.control.resumed`, `guard.control.aborted`, `guard.human.action`, `guard.session.ended`. |
+| `task.artifact_written` | Screenshot, HTML, video, trace or session written to store. |
+| `task.evaluated` | Evaluation result (score 0, verdict `fail` for a failed run). |
+| `task.completed` / `task.review_required` | Final status after a successful run. |
+| `task.failed` | Task failed (deterministic failure, or infrastructure failure after the last attempt). |
+| `task.dlq` | Task published to the DLQ. |
 | `task.self_healed` | Broken DOM selector recovered via heuristic cascade. |
-| `task.aborted` | Task interrupted via online cancellation endpoint. |
-| `task.paused` | Task suspended for Human-in-the-Loop takeover. |
-| `task.interacted` | Mouse click, keyboard typing, or key press injected. |
-| `task.resumed` | Automation loop resumed following human intervention. |
+| `task.human_intervened` | An operator paused or acted during the run. |
+| `task.abort_requested` / `task.aborted` | Abort requested through the API; task ended `aborted`. |
+| `task.paused_for_hitl` / `task.resumed_from_hitl` | Operator pause and resume requests. |
 | `task.dlq_replayed` | Failed DLQ task requeued for execution. |
 | `task.dlq_quarantined` | Poisoned task isolated from bulk retry flows. |
-| `scheduled_task.created` | New Cron schedule registered. |
-| `scheduled_task.triggered` | Cron dispatcher initiated recurring task run. |
+| `scheduled_task.created` / `scheduled_task.updated` | Cron schedule registered or modified. |
+| `scheduled_task.triggered` / `scheduled_task.manual_triggered` / `scheduled_task.skipped` | Cron dispatcher run, **Run Now**, or a run skipped by the concurrency policy. |
 | `session.revoked` | Browser credentials marked revoked in vault. |
-| `session.validated` | KMS cryptographic round-trip verified session integrity. |
-| `auth.oidc_callback_success` | OIDC Authorization Code Flow SSO completed successfully. |
-| `federation.heartbeat` | Cluster node heartbeat registered. |
-| `federation.re_elected` | Cluster scheduler leadership reassigned to standby node. |
-| `alert.test_dispatched` | Outbound test notification sent to Slack/Discord webhook. |
+| `alert.dispatched` | Outbound test notification sent to the alert webhook. |
