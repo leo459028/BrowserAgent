@@ -83,6 +83,18 @@ After the fixes: `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` → `325 p
 - Pre-existing, found in the walkthrough and fixed afterwards (section 6): approve and DLQ replay published before commit (a task could stay `queued`); the schedule Pause/Resume button got `403`.
 - Timing on Windows: `time.monotonic` ticks about every 15.6 ms; one test allows 20 ms below a 300 ms wait. Under heavy concurrent load (two full suites at once) some Playwright tests time out (`Page.goto` 1000 ms, `net::ERR_FAILED`) and `test_failure_classes.py::test_second_attempt_adds_rows_and_api_shows_the_latest` failed once; each passes alone and the sequential full runs above are clean.
 
+### 6. Fixes for the two pre-existing bugs (commit `bf18c29`)
+
+- **Approve / DLQ replay published before commit.** `commit_then_publish` (`services/tasks.py`) commits the `queued` status first; a publish failure restores the previous status with `task.queue_publish_failed` and returns `503`. Reproduced by `tests/platform/test_publish_after_commit.py` (a fake bus reads the task through its own SQLite connection at publish time: before the fix it read `pending_approval` / `failed`).
+- **Schedule Pause / Resume `403`.** `PATCH /v1/scheduled-tasks/{id}` now accepts `operator` for `is_active` only. Reproduced by `tests/platform/test_schedule_toggle_roles.py`.
+
+| Check | Result |
+| :--- | :--- |
+| `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` | `336 passed, 5 warnings in 372.74s (0:06:12)` |
+| `python -m compileall src tests worker alembic`, `git diff --check` | exit 0, no output |
+| `docker compose up -d --build`, then 12 tasks created and approved back to back through the API | all 12 `completed` within 53 s; none left `queued` |
+| `/operations` → **Scheduled Tasks** → **Pause**, then **Resume** (sent as `operator`) | `PATCH` `200` both times; button label `Pause` → `Resume` → `Pause`, `is_active` `true` → `false` → `true` |
+
 ---
 
 ## Pre-release v1.5.0-alpha.1 — 2026-12-08
