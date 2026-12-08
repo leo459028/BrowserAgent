@@ -23,7 +23,7 @@
 
 Autonomous browser agents possess immense potential for automating repetitive web workflows—such as inspecting partner portals, auditing SaaS dashboards, extracting regulated reports, and performing production smoke tests. However, deploying unconstrained AI agents in enterprise environments introduces critical risks: **prompt injection vulnerabilities, unauthorized high-risk actions, unmasked credential leakage, and silent execution failures**.
 
-**BrowserAgent (v1.4.2)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
+**BrowserAgent (v1.5.0-alpha.1, pre-release)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
 
 Every browser action is governed, audited, observable, and instantly interruptible by human operators.
 
@@ -327,7 +327,7 @@ For automated GitOps deployment, an ArgoCD application manifest is provided at `
 | **[DOCS/DEVELOPMENT.md](DOCS/DEVELOPMENT.md)** | Local development environment setup, mock backends, and debugging guide |
 | **[DOCS/manual_test.md](DOCS/manual_test.md)** | Step-by-step UI manual testing guide, checklist, and verification scripts |
 | **[DOCS/TEST_REPORT.md](DOCS/TEST_REPORT.md)** | Verified test execution logs, coverage metrics, and platform readiness |
-| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.4.2) and future v1.5 candidate roadmap |
+| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.0-alpha.1) and future v1.5 candidate roadmap |
 
 ---
 

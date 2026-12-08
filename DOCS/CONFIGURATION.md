@@ -9,7 +9,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | Variable | Default / Example | Description |
 | :--- | :--- | :--- |
 | `APP_NAME` | `browser-agent` | Application name displayed in OpenAPI documentation and headers. |
-| `APP_VERSION` | `1.4.2` | Semantic release version. |
+| `APP_VERSION` | `1.5.0-alpha.1` | Semantic release version. |
 | `APP_ENV` | `local` | Deployment environment identifier (`local`, `staging`, `production`). |
 | `APP_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `APP_SECRET_KEY` | `change-me` | Secret key used to sign local development HS256 tokens. Must be modified in production. |
@@ -89,7 +89,7 @@ BrowserAgent provides production-ready Helm 3 chart templates under `deploy/helm
 
 ```text
 deploy/helm/browser-agent/
-├── Chart.yaml                  # Chart definition (version 1.4.2)
+├── Chart.yaml                  # Chart definition (version 1.5.0-alpha.1)
 ├── values.yaml                 # Production default configurations
 └── templates/
     ├── NOTES.txt               # Post-installation instructions

@@ -1,6 +1,23 @@
-# Automated & End-to-End Test Report (v1.4.2)
+# Automated & End-to-End Test Report (v1.5.0-alpha.1)
 
-*Last Updated: 2026-12-08 (v1.4.2 + `browser_guard` core library, Phase 1)*
+*Last Updated: 2026-12-08 (pre-release v1.5.0-alpha.1: v1.4.2 platform + `browser_guard` core library, Phase 1)*
+
+---
+
+## Pre-release v1.5.0-alpha.1 — 2026-12-08
+
+Branch `release/v1.5.0-alpha.1` = `main` + `fix/minio-image` (Compose without the removed MinIO image) + `feat/browser-guard-core` (core library, Phase 1). Version strings: `pyproject.toml` `1.5.0a1` (PEP 440), `APP_VERSION` / Helm `version` / `appVersion` / image tag `1.5.0-alpha.1`. The Helm version check in `tests/test_v13_features.py` and the two E2E scripts now also accept `1.5.0-alpha.1`. The core API stays unstable until v1.5.0.
+
+| Command | Result |
+| :--- | :--- |
+| `pytest -q` (host, Windows, Python 3.11.9) | `226 passed, 4 warnings in 289.45s (0:04:49)` |
+| `python -m compileall src tests worker alembic` | exit 0 |
+| `git diff --check` | no output |
+| `python examples/governed_session_demo.py` | exit 0, last event `25 session.ended`; `demo-password` not in `events.jsonl` (`False`) |
+| `docker compose up -d --build` | exit 0; `api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper` up; `/healthz` 200; `/readyz` `{"status":"ready"}`; `/operations` 200; OpenAPI `info.version` `1.5.0-alpha.1` |
+| `docker compose exec -T api pytest -q` (Linux container, Python 3.12.16, Chromium/Firefox/WebKit installed in the image) | `226 passed, 2 warnings in 212.09s (0:03:32)` |
+
+The container run is the first time the `browser_guard` core tests ran on Linux; all 121 passed there on the three engines. The UI walkthrough in `DOCS/manual_test.md` was not repeated for this pre-release (the platform code and `/operations` are unchanged apart from the version string).
 
 ---
 
@@ -48,7 +65,7 @@ python examples/governed_session_demo.py        # exit code 0
 Demo output (abridged): `approval requested for click #submit (rule submit-needs-approval matched) -> approved`, an observation showing `Bearer [REDACTED_TOKEN]` and `button "Order placed"`, the screenshot path, and 25 events from `1 session.started` to `25 session.ended`, including `13 navigation.blocked`, `17 approval.requested` and `18 approval.resolved`. `demo-password` does not occur in `scratch/browser_guard_demo/events.jsonl` (checked: `False`).
 
 ### Docker Compose
-Docker Desktop was running (server 29.9.2), but `docker compose up -d --build` failed before any container started: `pull access denied for minio/minio, repository does not exist or may require 'docker login'`, and the Kafka/ZooKeeper image pulls were interrupted with it. **No container test result is recorded for this phase.** The compose file is unchanged by this phase; the image source for MinIO needs attention separately.
+Docker Desktop was running (server 29.9.2), but `docker compose up -d --build` failed before any container started: `pull access denied for minio/minio, repository does not exist or may require 'docker login'`, and the Kafka/ZooKeeper image pulls were interrupted with it. **No container test result was recorded on the branch itself.** The MinIO image was replaced afterwards (section 2.1), and the merged pre-release passed in containers (section "Pre-release v1.5.0-alpha.1" above).
 
 ### Behaviour found and fixed while testing (real engine behaviour)
 - Playwright does not route redirect hops again: Chromium followed a `302` from an allowed host to the disallowed host. The guard now fetches each checked navigation with redirects off and checks every `Location`.

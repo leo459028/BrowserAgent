@@ -1,4 +1,4 @@
-# Operations Center Manual Testing Guide (v1.4.2)
+# Operations Center Manual Testing Guide (v1.5.0-alpha.1)
 
 This manual testing guide provides end-to-end operational instructions for verifying the **BrowserAgent Operations Center**.
 
@@ -200,7 +200,7 @@ Upon loading the page, the top navigation bar displays essential platform badges
 
 ## PowerShell Automated Smoke Verification Script
 
-Execute the following PowerShell script to verify all core v1.4.2 endpoints:
+Execute the following PowerShell script to verify all core v1.5.0-alpha.1 endpoints:
 
 ```powershell
 # 1. Acquire tokens across all roles
@@ -264,5 +264,5 @@ Write-Host "Matrix Dispatched! Matrix ID: $($matrixRes.matrix_id), Total Tasks: 
 # 6. Retrieve matrix summary
 $matrixSummary = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8000/v1/tasks/matrix/$($matrixRes.matrix_id)" -Headers $opHeaders
 Write-Host "Matrix Tasks Count: $($matrixSummary.tasks.Count)" -ForegroundColor Green
-Write-Host "v1.4.2 Verification Completed Successfully!" -ForegroundColor Green
+Write-Host "v1.5.0-alpha.1 Verification Completed Successfully!" -ForegroundColor Green
 ```

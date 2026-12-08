@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "browser-agent-prod"
-version = "1.4.2"
+version = "1.5.0a1"
 description = "Enterprise Browser Agent platform scaffold"
 requires-python = ">=3.12"
 dependencies = [

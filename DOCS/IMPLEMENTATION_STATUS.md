@@ -1,6 +1,6 @@
 # Implementation Status Matrix
 
-*Last Updated: 2026-12-08 (Release v1.4.2 + `browser_guard` core, Phase 1)*
+*Last Updated: 2026-12-08 (Pre-release v1.5.0-alpha.1: v1.4.2 platform + `browser_guard` core, Phase 1)*
 
 ---
 
@@ -26,7 +26,7 @@ Building upon the robust foundation of v1.3 (OIDC SSO, Session KMS Vault, Select
 - [x] **Zero-Trust Dynamic DLP Service (`src/browser_agent/services/dlp.py`, `GET /v1/ops/dlp/status`)**: Injects `filter: blur(8px)` onto password input fields; scrubs high-entropy tokens (Bearer, JWT, OpenAI, AWS) from metadata, logs, and artifacts.
 - [x] **Multi-Cluster Federation Manager (`src/browser_agent/services/federation.py`, `GET/POST /v1/ops/federation/*`)**: Distributed heartbeat leasing, automatic leader promotion on heartbeat timeout, split-brain protection, and administrative leadership re-election.
 - [x] **Database Schema Migrations (`alembic/versions/0004_v14_federation_and_matrix.py`)**: Created `cluster_nodes` table; extended `tasks` table with `browser_engine`, `matrix_id`, `human_intervened`, and `dlp_masked`.
-- [x] **Enterprise Helm 3 Chart (`deploy/helm/browser-agent/`)**: Version 1.4.2 chart with complete templates and production values covering DLP, federation, matrix runners, and KEDA autoscaling.
+- [x] **Enterprise Helm 3 Chart (`deploy/helm/browser-agent/`)**: Version 1.5.0-alpha.1 chart with complete templates and production values covering DLP, federation, matrix runners, and KEDA autoscaling.
 - [x] **Enterprise OIDC Authorization Code Flow SSO (`GET /v1/auth/oidc/login`, `GET /v1/auth/oidc/callback`)**: PKCE code verifier/challenge generation, CSRF state verification, JWT claim validation, and secure HttpOnly `ba_session` cookie governance.
 - [x] **KMS Cryptographic Session Vault (`src/browser_agent/crypto/kms.py`)**: AES-256-GCM envelope encryption supporting Local Keystore, AWS KMS, and HashiCorp Vault drivers with tenant AAD binding and key rotation.
 - [x] **KMS Cryptographic Verification Endpoints (`GET /v1/ops/kms/status`, `GET /v1/sessions/{name}/validate`)**: Real-time encryption/decryption round-trip diagnostics and session integrity validation.

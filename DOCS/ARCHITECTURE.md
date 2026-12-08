@@ -2,7 +2,7 @@
 
 BrowserAgent is engineered around a decoupled tripartite architecture: the **Control Plane**, the **Data Plane**, and the **Governance & Safety Layer**.
 
-Version **1.4.2** builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
+Version **1.5.0-alpha.1** (the v1.4.2 platform plus the `browser_guard` core preview) builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
 - **Bidirectional Remote Takeover (Human-in-the-Loop)**
 - **Cross-Browser Matrix Execution Engine (Chromium, Firefox, WebKit)**
 - **Zero-Trust Dynamic DLP (Data Loss Prevention) Pipeline**
