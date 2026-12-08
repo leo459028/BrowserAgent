@@ -817,6 +817,9 @@ class GovernedSession:
             if self._blocked_count > blocked_before:
                 await self._fail(request, exc, started, blocked=True)
             await self._fail(request, exc, started)
+        if request.kind == "goto" and self._blocked_count > blocked_before:
+            # The engine reported the cancelled navigation as a success.
+            await self._fail(request, GuardError("navigation was blocked by the allowlist"), started, blocked=True)
         duration_ms = round((time.monotonic() - started) * 1000, 3)
         self.state.action_count += 1
         self.state.url = self._page.url

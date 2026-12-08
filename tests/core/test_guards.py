@@ -44,10 +44,13 @@ async def test_click_through_to_disallowed_host_is_blocked(ctx, site, blocked):
     page = await ctx.new_page()
     await page.goto(site.allowed + "/index.html")
     before = site.blocked_hits()
+    await page.fill("#user", "kept")
     await page.click("#out")
     await page.wait_for_timeout(500)
     await assert_never_reached_blocked_host(page, site, before)
     assert blocked and blocked[0][0].startswith(site.blocked)
+    assert urlparse(page.url).hostname == "localhost"
+    assert await page.locator("#user").input_value() == "kept"  # the page was not replaced
 
 
 @pytest.mark.all_engines
@@ -59,6 +62,7 @@ async def test_redirect_to_disallowed_host_is_blocked(ctx, site, blocked):
     await page.wait_for_timeout(500)
     await assert_never_reached_blocked_host(page, site, before)
     assert blocked and blocked[0][0].startswith(site.blocked)
+    assert urlparse(page.url).hostname == "localhost"
 
 
 @pytest.mark.all_engines
@@ -74,11 +78,15 @@ async def test_popup_to_disallowed_host_is_blocked(ctx, site, blocked):  # Revie
     page = await ctx.new_page()
     await page.goto(site.allowed + "/index.html")
     before = site.blocked_hits()
-    async with ctx.expect_page() as info:
-        await page.click("#popup")
-    popup = await info.value
-    await popup.wait_for_timeout(500)
-    await assert_never_reached_blocked_host(popup, site, before)
+    popups = []
+    ctx.on("page", lambda p: popups.append(p))
+    await page.click("#popup")
+    await page.wait_for_timeout(1000)
+    # Engines may not open the popup at all once its first navigation is cancelled.
+    for popup in popups:
+        await assert_never_reached_blocked_host(popup, site, before)
+        assert urlparse(popup.url).hostname != "127.0.0.1"
+    assert site.blocked_hits() == before
     assert blocked and blocked[0][0].startswith(site.blocked)
     assert urlparse(page.url).hostname == "localhost"  # the opener keeps its page
 

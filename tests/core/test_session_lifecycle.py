@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 import pytest
 
 from browser_guard.artifacts import LocalArtifactStore
@@ -26,6 +28,7 @@ async def test_raw_page_is_flagged_once_and_guards_still_apply(make_session, sit
     assert types_of(gs).count("raw.accessed") == 1 and gs.state.action_level_governed is False
     assert "navigation.blocked" in types_of(gs)
     await assert_never_reached_blocked_host(page, site, before)
+    assert urlparse(page.url).hostname == "localhost"
 
 
 async def test_screenshot_video_and_trace_artifacts(make_session, site):

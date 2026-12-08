@@ -61,10 +61,15 @@ async def install_network_guard(
     subresources: Literal["any", "allowlist"],
     on_blocked: BlockedCallback,
 ) -> None:
-    """Abort navigations (main frame, sub-frames, popups) that leave the allowlist.
+    """Stop navigations (main frame, sub-frames, popups) that leave the allowlist.
 
-    With subresources="allowlist" every other http(s) request is checked the same way.
-    Blocked requests are aborted first and reported through on_blocked afterwards, so a
+    A blocked navigation is answered with ``204 No Content`` by the guard itself, never
+    by the disallowed host: browsers cancel a navigation that gets a 204 and keep the
+    current document, so the page (and anything typed into it) stays where it was and a
+    popup to a disallowed host does not open. Other requests are checked only with
+    subresources="allowlist" and are aborted with "blockedbyclient".
+
+    Blocked requests are stopped first and reported through on_blocked afterwards, so a
     failing reporter can never let a request through.
     """
     if subresources not in ("any", "allowlist"):
@@ -82,7 +87,7 @@ async def install_network_guard(
             await route.continue_()
             return
         if not navigation_allowed(url, domains):
-            await _block(route, url, request.resource_type)
+            await _block(route, url, request.resource_type, is_navigation)
             return
         if urlparse(url).scheme not in ("http", "https"):  # about:blank
             await route.continue_()
@@ -100,12 +105,15 @@ async def install_network_guard(
             if location:
                 target = urljoin(url, location)
                 if not navigation_allowed(target, domains):
-                    await _block(route, target, request.resource_type)
+                    await _block(route, target, request.resource_type, is_navigation)
                     return
         await route.fulfill(response=response)
 
-    async def _block(route: Any, url: str, resource_type: str) -> None:
-        await route.abort("blockedbyclient")
+    async def _block(route: Any, url: str, resource_type: str, is_navigation: bool) -> None:
+        if is_navigation:
+            await route.fulfill(status=204, body="")
+        else:
+            await route.abort("blockedbyclient")
         try:
             await on_blocked(url, resource_type)
         except Exception as exc:  # the request is already blocked; never fail the route
