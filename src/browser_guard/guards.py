@@ -1,0 +1,142 @@
+"""Context-level guards. They hold for every page of the context, including raw page use."""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Awaitable, Callable, Literal, Sequence
+from urllib.parse import urljoin, urlparse
+
+from .policy import host_allowed
+
+logger = logging.getLogger("browser_guard.guards")
+
+__all__ = [
+    "CONTEXT_DEFAULTS",
+    "DEFAULT_MASK_SELECTORS",
+    "BlockedCallback",
+    "install_dlp_mask",
+    "install_network_guard",
+    "navigation_allowed",
+]
+
+# Service workers can issue requests the context route handler never sees.
+CONTEXT_DEFAULTS: dict[str, Any] = {"service_workers": "block"}
+
+# The selectors of browser_agent.services.dlp.DLP_CSS_MASK, in the same order.
+DEFAULT_MASK_SELECTORS: tuple[str, ...] = (
+    'input[type="password"]',
+    '[data-sensitive="true"]',
+    'input[name*="card"]',
+    'input[name*="cvv"]',
+    'input[name*="ssn"]',
+    'input[autocomplete*="cc-"]',
+)
+
+_MASK_DECLARATIONS = (
+    "filter: blur(8px) !important;"
+    " background-color: #1a202c !important;"
+    " color: transparent !important;"
+    " text-shadow: none !important;"
+)
+
+BlockedCallback = Callable[[str, str], Awaitable[None]]
+
+_PASS_SCHEMES = {"data", "blob", "about"}
+
+
+def navigation_allowed(url: str, allow_domains: Sequence[str]) -> bool:
+    """Only http(s) URLs on an allowed host, or exactly about:blank, may be navigated to."""
+    if url == "about:blank":
+        return True
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    return host_allowed(parsed.hostname or "", allow_domains)
+
+
+async def install_network_guard(
+    context: Any,
+    allow_domains: Sequence[str],
+    subresources: Literal["any", "allowlist"],
+    on_blocked: BlockedCallback,
+) -> None:
+    """Abort navigations (main frame, sub-frames, popups) that leave the allowlist.
+
+    With subresources="allowlist" every other http(s) request is checked the same way.
+    Blocked requests are aborted first and reported through on_blocked afterwards, so a
+    failing reporter can never let a request through.
+    """
+    if subresources not in ("any", "allowlist"):
+        raise ValueError("subresources must be 'any' or 'allowlist'")
+    domains = tuple(allow_domains)
+
+    async def handler(route: Any, request: Any) -> None:
+        url = request.url
+        try:
+            is_navigation = request.is_navigation_request()
+        except Exception:
+            is_navigation = True  # fail closed: treat an unknown request as a navigation
+        checked = is_navigation or (subresources == "allowlist" and urlparse(url).scheme not in _PASS_SCHEMES)
+        if not checked:
+            await route.continue_()
+            return
+        if not navigation_allowed(url, domains):
+            await _block(route, url, request.resource_type)
+            return
+        if urlparse(url).scheme not in ("http", "https"):  # about:blank
+            await route.continue_()
+            return
+        # Some engines follow redirects without routing the next hop again, so the
+        # request is fetched here with redirects off and each Location is checked.
+        try:
+            response = await route.fetch(max_redirects=0)
+        except Exception as exc:
+            logger.debug("guarded fetch failed for %s: %s", url, exc)
+            await route.abort("failed")
+            return
+        if 300 <= response.status < 400:
+            location = response.headers.get("location")
+            if location:
+                target = urljoin(url, location)
+                if not navigation_allowed(target, domains):
+                    await _block(route, target, request.resource_type)
+                    return
+        await route.fulfill(response=response)
+
+    async def _block(route: Any, url: str, resource_type: str) -> None:
+        await route.abort("blockedbyclient")
+        try:
+            await on_blocked(url, resource_type)
+        except Exception as exc:  # the request is already blocked; never fail the route
+            logger.warning("on_blocked callback failed for %s: %s", url, exc)
+
+    await context.route("**/*", handler)
+
+
+def _mask_script(mask_selectors: Sequence[str]) -> str:
+    css = ",\n".join(mask_selectors) + " { " + _MASK_DECLARATIONS + " }"
+    return (
+        "(() => {\n"
+        f"  const css = {json.dumps(css)};\n"
+        "  const install = () => {\n"
+        "    const root = document.documentElement;\n"
+        "    if (!root) return false;\n"
+        "    if (document.querySelector('style[data-browser-guard=\"dlp\"]')) return true;\n"
+        "    const style = document.createElement('style');\n"
+        "    style.setAttribute('data-browser-guard', 'dlp');\n"
+        "    style.textContent = css;\n"
+        "    (document.head || root).appendChild(style);\n"
+        "    return true;\n"
+        "  };\n"
+        "  if (!install()) document.addEventListener('DOMContentLoaded', install, { once: true });\n"
+        "  document.addEventListener('DOMContentLoaded', install, { once: true });\n"
+        "})();\n"
+    )
+
+
+async def install_dlp_mask(context: Any, mask_selectors: Sequence[str] = DEFAULT_MASK_SELECTORS) -> None:
+    """Install the masking stylesheet in every document and frame before first paint."""
+    if not mask_selectors:
+        return
+    await context.add_init_script(script=_mask_script(mask_selectors))
