@@ -124,11 +124,23 @@ def test_kms_providers_status_and_mock_capabilities():
     local = LocalKmsProvider("01234567890123456789012345678901")
     assert local.status()["status"] == "active"
 
-    aws = AwsKmsProvider("arn:aws:kms:us-east-1:123456789012:key/test-key")
-    assert aws.status()["provider"] == "aws"
+    # No fallback keys: AWS and Vault go through an injected client / post (see tests/platform/test_kms_fail_closed.py).
+    from unittest.mock import Mock
+    dek = b"k" * 32
+    client = Mock()
+    client.generate_data_key.return_value = {"Plaintext": dek, "CiphertextBlob": b"blob"}
+    client.decrypt.return_value = {"Plaintext": dek}
+    aws = AwsKmsProvider("arn:aws:kms:us-east-1:123456789012:key/test-key", client=client)
+    assert aws.status()["provider"] == "aws" and aws.status()["status"] == "active"
 
-    vault = VaultKmsProvider("http://localhost:8200", "token", "transit-key")
-    assert vault.status()["provider"] == "vault"
+    import base64
+    def post(url, headers, body):
+        if "datakey" in url:
+            return {"data": {"plaintext": base64.b64encode(dek).decode(), "ciphertext": "vault:v1:blob"}}
+        return {"data": {"plaintext": base64.b64encode(dek).decode()}}
+    vault = VaultKmsProvider("http://localhost:8200", "token", "transit-key", post=post)
+    assert vault.status()["provider"] == "vault" and vault.status()["status"] == "active"
+    assert VaultKmsProvider("http://localhost:8200", "", "transit-key", post=post).status()["status"] == "unavailable"
 
 
 # --- 2. Heuristic Self-Healing: covered by tests/core/test_healing.py (browser_guard.healing) ---
@@ -331,14 +343,13 @@ def test_helm_chart_files_structure():
 
 # --- 8. 向後相容性與生命週期進階測試 ---
 
-def test_plaintext_session_backward_compatibility():
-    """驗證舊版本未加密之明文 storage_state 仍可透明正常讀取"""
+def test_plaintext_session_is_rejected():
+    """v1.5: unencrypted legacy storage_state is rejected (fail closed), never parsed as plaintext."""
     legacy_payload = {"cookies": [{"name": "old_auth", "value": "legacy_val"}], "origins": []}
     legacy_bytes = json.dumps(legacy_payload).encode("utf-8")
 
-    # 無 encryption metadata
-    decrypted = decrypt_session_vault_payload(legacy_bytes, metadata={}, tenant_id="any-tenant")
-    assert decrypted == legacy_payload
+    with pytest.raises(ValueError, match="not encrypted"):
+        decrypt_session_vault_payload(legacy_bytes, metadata={}, tenant_id="any-tenant")
 
 
 def test_task_abort_api_and_broadcaster_event():

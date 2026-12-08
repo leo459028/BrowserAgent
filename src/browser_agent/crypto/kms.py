@@ -12,45 +12,54 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from ..config import Settings, get_settings
 
 
+class KmsError(RuntimeError):
+    """A KMS provider could not produce or unwrap a data key. Providers never fall back."""
+
+
 class KmsProvider(ABC):
     @property
     @abstractmethod
     def provider_name(self) -> str:
         pass
 
+    @property
+    @abstractmethod
+    def default_key_id(self) -> str:
+        pass
+
     @abstractmethod
     def generate_data_key(self, key_id: str) -> tuple[bytes, bytes]:
-        """生成 DEK，回傳 (plaintext_dek 32 bytes, encrypted_dek bytes)"""
-        pass
+        """Return (plaintext_dek 32 bytes, encrypted_dek bytes); raise KmsError on any failure."""
 
     @abstractmethod
     def decrypt_data_key(self, encrypted_dek: bytes, key_id: str) -> bytes:
-        """解密 encrypted_dek，回傳 plaintext_dek 32 bytes"""
-        pass
+        """Return the 32-byte plaintext DEK; raise KmsError on any failure."""
 
-    @abstractmethod
+    def _status_details(self) -> dict[str, Any]:
+        return {}
+
     def status(self) -> dict[str, Any]:
-        """檢查 Provider 健康狀態"""
-        pass
+        """Generate-then-decrypt round trip; reports unavailable instead of raising."""
+        result: dict[str, Any] = {"provider": self.provider_name, "key_id": self.default_key_id,
+                                  **self._status_details()}
+        try:
+            dek, wrapped = self.generate_data_key(self.default_key_id)
+            if self.decrypt_data_key(wrapped, self.default_key_id) != dek:
+                raise KmsError("data key round trip returned a different key")
+        except Exception as exc:  # noqa: BLE001 - status reports, never raises
+            result.update(status="unavailable", error=str(exc) or type(exc).__name__)
+            return result
+        result["status"] = "active"
+        return result
 
 
 class LocalKmsProvider(KmsProvider):
-    """
-    本機 / Docker 開發環境之 KMS 提供者
-    使用 AES-256-GCM 主金鑰 (KEK) 來封裝動態生成的 Data Encryption Key (DEK)
-    """
+    """Development KMS: an AES-256-GCM key-encryption key wraps each data key."""
 
     def __init__(self, master_key: str | bytes, default_key_id: str = "local-kek-v1"):
-        if isinstance(master_key, str):
-            master_key_bytes = master_key.encode("utf-8")
-        else:
-            master_key_bytes = master_key
-        # 確保 master_key 為 32 bytes (256-bit)
-        if len(master_key_bytes) < 32:
-            master_key_bytes = master_key_bytes.ljust(32, b"0")
-        elif len(master_key_bytes) > 32:
-            master_key_bytes = master_key_bytes[:32]
-
+        master_key_bytes = master_key.encode("utf-8") if isinstance(master_key, str) else bytes(master_key)
+        if len(master_key_bytes) != 32:
+            raise KmsError("KMS_MASTER_KEY must be exactly 32 bytes")
         self._kek = master_key_bytes
         self._default_key_id = default_key_id
 
@@ -58,109 +67,129 @@ class LocalKmsProvider(KmsProvider):
     def provider_name(self) -> str:
         return "local"
 
+    @property
+    def default_key_id(self) -> str:
+        return self._default_key_id
+
     def generate_data_key(self, key_id: str) -> tuple[bytes, bytes]:
-        # 產生 32 bytes (256-bit) 之隨機對稱密鑰 DEK
         plaintext_dek = secrets.token_bytes(32)
         nonce = secrets.token_bytes(12)
-        aesgcm = AESGCM(self._kek)
-        # 用 KEK 加密 DEK，AAD 帶入 key_id
-        ciphertext = aesgcm.encrypt(nonce, plaintext_dek, associated_data=key_id.encode("utf-8"))
-        encrypted_dek = nonce + ciphertext
-        return plaintext_dek, encrypted_dek
+        ciphertext = AESGCM(self._kek).encrypt(nonce, plaintext_dek, associated_data=key_id.encode("utf-8"))
+        return plaintext_dek, nonce + ciphertext
 
     def decrypt_data_key(self, encrypted_dek: bytes, key_id: str) -> bytes:
         if len(encrypted_dek) < 28:
-            raise ValueError("invalid encrypted_dek payload length")
-        nonce = encrypted_dek[:12]
-        ciphertext = encrypted_dek[12:]
-        aesgcm = AESGCM(self._kek)
+            raise KmsError("invalid encrypted_dek payload length")
         try:
-            return aesgcm.decrypt(nonce, ciphertext, associated_data=key_id.encode("utf-8"))
+            return AESGCM(self._kek).decrypt(encrypted_dek[:12], encrypted_dek[12:],
+                                             associated_data=key_id.encode("utf-8"))
         except Exception as exc:
-            raise ValueError(f"failed to decrypt data key: {exc}") from exc
+            raise KmsError(f"failed to decrypt data key: {exc}") from exc
 
-    def status(self) -> dict[str, Any]:
-        return {
-            "provider": self.provider_name,
-            "key_id": self._default_key_id,
-            "status": "active",
-            "algorithm": "AES-256-GCM",
-            "key_length_bits": 256,
-        }
+    def _status_details(self) -> dict[str, Any]:
+        return {"algorithm": "AES-256-GCM", "key_length_bits": 256}
 
 
 class AwsKmsProvider(KmsProvider):
-    """
-    AWS KMS 信封加密提供者（相容 AWS KMS GenerateDataKey / Decrypt 介面）
-    支援生產環境或 Mock 模擬模式
-    """
+    """AWS KMS GenerateDataKey / Decrypt. No fallback: every failure raises KmsError."""
 
-    def __init__(self, key_id: str, region_name: str = "us-east-1"):
+    def __init__(self, key_id: str, region_name: str = "us-east-1", client: Any = None):
         self.key_id = key_id
         self.region_name = region_name
-        self._fallback = LocalKmsProvider("aws-mock-master-key-32bytes-!", default_key_id=key_id)
+        self._client = client
 
     @property
     def provider_name(self) -> str:
         return "aws"
 
+    @property
+    def default_key_id(self) -> str:
+        return self.key_id
+
+    def _kms(self):
+        if self._client is None:
+            try:
+                import boto3
+                self._client = boto3.client("kms", region_name=self.region_name)
+            except Exception as exc:
+                raise KmsError(f"AWS KMS client unavailable: {exc}") from exc
+        return self._client
+
     def generate_data_key(self, key_id: str) -> tuple[bytes, bytes]:
         try:
-            import boto3
-            client = boto3.client("kms", region_name=self.region_name)
-            resp = client.generate_data_key(KeyId=key_id or self.key_id, KeySpec="AES_256")
+            resp = self._kms().generate_data_key(KeyId=key_id or self.key_id, KeySpec="AES_256")
             return resp["Plaintext"], resp["CiphertextBlob"]
-        except Exception:
-            # 安全降級為 Mock 模式（例如本機測試無 AWS 憑證時）
-            return self._fallback.generate_data_key(key_id)
+        except KmsError:
+            raise
+        except Exception as exc:
+            raise KmsError(f"AWS KMS GenerateDataKey failed: {exc}") from exc
 
     def decrypt_data_key(self, encrypted_dek: bytes, key_id: str) -> bytes:
         try:
-            import boto3
-            client = boto3.client("kms", region_name=self.region_name)
-            resp = client.decrypt(CiphertextBlob=encrypted_dek, KeyId=key_id or self.key_id)
-            return resp["Plaintext"]
-        except Exception:
-            return self._fallback.decrypt_data_key(encrypted_dek, key_id)
+            return self._kms().decrypt(CiphertextBlob=encrypted_dek, KeyId=key_id or self.key_id)["Plaintext"]
+        except KmsError:
+            raise
+        except Exception as exc:
+            raise KmsError(f"AWS KMS Decrypt failed: {exc}") from exc
 
-    def status(self) -> dict[str, Any]:
-        return {
-            "provider": self.provider_name,
-            "key_id": self.key_id,
-            "region": self.region_name,
-            "status": "active",
-        }
+    def _status_details(self) -> dict[str, Any]:
+        return {"region": self.region_name}
+
+
+def _urllib_post(url: str, headers: dict, body: dict) -> dict:
+    import urllib.request
+
+    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                     headers={"Content-Type": "application/json", **headers})
+    with urllib.request.urlopen(request, timeout=5) as response:  # noqa: S310 - operator-configured VAULT_ADDR
+        return json.loads(response.read().decode("utf-8"))
 
 
 class VaultKmsProvider(KmsProvider):
-    """
-    HashiCorp Vault Transit Secrets Engine 信封加密提供者
-    """
+    """HashiCorp Vault Transit: datakey/plaintext and decrypt. No fallback: every failure raises KmsError."""
 
-    def __init__(self, vault_addr: str, token: str, key_id: str = "browser-agent-session-key"):
-        self.vault_addr = vault_addr
+    def __init__(self, vault_addr: str, token: str, key_id: str = "browser-agent-session-key", post=None):
+        self.vault_addr = (vault_addr or "").rstrip("/")
         self.token = token
         self.key_id = key_id
-        self._fallback = LocalKmsProvider("vault-mock-master-key-32bytes", default_key_id=key_id)
+        self._post = post or _urllib_post
 
     @property
     def provider_name(self) -> str:
         return "vault"
 
+    @property
+    def default_key_id(self) -> str:
+        return self.key_id
+
+    def _call(self, path: str, body: dict) -> dict:
+        if not self.token:
+            raise KmsError("VAULT_TOKEN is empty")
+        try:
+            response = self._post(f"{self.vault_addr}/v1/transit/{path}", {"X-Vault-Token": self.token}, body)
+        except Exception as exc:
+            raise KmsError(f"Vault Transit request failed: {exc}") from exc
+        data = (response or {}).get("data") if isinstance(response, dict) else None
+        if not isinstance(data, dict):
+            raise KmsError(f"Vault Transit returned no data: {response}")
+        return data
+
     def generate_data_key(self, key_id: str) -> tuple[bytes, bytes]:
-        # 預設使用標準 Transit Engine 規格或降級 Mock
-        return self._fallback.generate_data_key(key_id or self.key_id)
+        data = self._call(f"datakey/plaintext/{key_id or self.key_id}", {"bits": 256})
+        try:
+            return base64.b64decode(data["plaintext"]), data["ciphertext"].encode("utf-8")
+        except Exception as exc:
+            raise KmsError(f"Vault Transit datakey response malformed: {exc}") from exc
 
     def decrypt_data_key(self, encrypted_dek: bytes, key_id: str) -> bytes:
-        return self._fallback.decrypt_data_key(encrypted_dek, key_id or self.key_id)
+        data = self._call(f"decrypt/{key_id or self.key_id}", {"ciphertext": encrypted_dek.decode("utf-8")})
+        try:
+            return base64.b64decode(data["plaintext"])
+        except Exception as exc:
+            raise KmsError(f"Vault Transit decrypt response malformed: {exc}") from exc
 
-    def status(self) -> dict[str, Any]:
-        return {
-            "provider": self.provider_name,
-            "vault_addr": self.vault_addr,
-            "key_id": self.key_id,
-            "status": "active",
-        }
+    def _status_details(self) -> dict[str, Any]:
+        return {"vault_addr": self.vault_addr}
 
 
 def get_kms_provider(settings: Settings | None = None) -> KmsProvider:
@@ -219,15 +248,11 @@ def decrypt_session_vault_payload(
     tenant_id: str,
     provider: KmsProvider | None = None,
 ) -> dict:
-    """
-    解密 Session 憑證。若 metadata 標記未加密（向後相容舊版本），則直接解析明文 JSON。
-    """
+    """Decrypt a Session Vault payload. Metadata not marked encrypted is rejected: no plaintext parsing."""
     meta = metadata or {}
     encryption_info = meta.get("encryption") or {}
-
-    # 向後相容：若未加密，直接作為 JSON 明文解析
     if not encryption_info.get("encrypted"):
-        return json.loads(stored_bytes.decode("utf-8"))
+        raise ValueError("session payload is not encrypted; plaintext sessions are rejected")
 
     settings = get_settings()
     provider = provider or get_kms_provider(settings)

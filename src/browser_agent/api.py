@@ -112,6 +112,17 @@ def configuration_checks(settings) -> tuple[dict, list[str]]:
         checks["allowlist"] = {"ready": ready, "domains_count": len(domains), "allow_all": allow_all}
         if not ready:
             warnings.append("ALLOWLIST_DOMAINS is empty: all navigation is blocked")
+    if hasattr(settings, "kms_provider"):
+        provider = (settings.kms_provider or "local").lower()
+        if provider == "local":
+            key = settings.kms_master_key or ""
+            ready = len(key.encode("utf-8")) == 32
+            message = "local key-encryption key is 32 bytes" if ready else "KMS_MASTER_KEY must be exactly 32 bytes"
+            if not ready:
+                warnings.append("KMS_MASTER_KEY must be exactly 32 bytes")
+        else:
+            ready, message = True, "checked by GET /v1/ops/kms/status"
+        checks["kms"] = {"ready": ready, "provider": provider, "message": message}
     return checks, warnings
 
 
@@ -785,6 +796,8 @@ def get_artifact_content(
     if not artifact:
         raise HTTPException(status_code=404, detail="artifact not found")
     ensure_artifact_access(artifact, actor.tenant_id)
+    if getattr(artifact, "artifact_type", None) == "trace" and not set(actor.roles).intersection({"operator", "admin"}):
+        raise HTTPException(status_code=403, detail="trace artifacts require operator or admin")
     settings = get_settings()
     metadata = artifact.metadata_ or {}
     media_type = metadata.get("content_type") or metadata.get("media_type") or "application/octet-stream"
@@ -1259,7 +1272,23 @@ def list_sessions(
                 "status": meta.get("status", "valid"),
                 "encryption": meta.get("encryption") or {"encrypted": False, "algorithm": "none"},
             }
+            if sessions_by_name[s_name]["status"] != "revoked":
+                reason = _session_invalid_reason(a, actor.tenant_id)
+                if reason:
+                    sessions_by_name[s_name]["status"] = "invalid"
+                    sessions_by_name[s_name]["invalid_reason"] = reason
     return list(sessions_by_name.values())
+
+
+def _session_invalid_reason(artifact, tenant_id) -> str | None:
+    """Try to decrypt one stored session; return the error text, or None when it decrypts."""
+    try:
+        store = build_artifact_store_from_settings(get_settings())
+        decrypt_session_vault_payload(store.read_bytes(artifact.uri), artifact.metadata_ or {},
+                                      tenant_id=str(tenant_id))
+    except Exception as exc:  # noqa: BLE001 - one bad session never fails the list
+        return str(exc) or type(exc).__name__
+    return None
 
 
 @router.post("/v1/sessions/{session_name}/validate")
@@ -1463,7 +1492,11 @@ def oidc_logout(response: Response):
 def get_kms_status(actor: ActorContext = Depends(require_roles("operator", "admin"))):
     """取得當前 Session Vault 之 KMS 信封加密狀態"""
     settings = get_settings()
-    provider = get_kms_provider(settings)
+    try:
+        provider = get_kms_provider(settings)
+    except Exception as exc:  # noqa: BLE001 - e.g. a wrong-length local key: report, never 500
+        return {"provider": (settings.kms_provider or "local").lower(), "key_id": settings.kms_key_id,
+                "status": "unavailable", "error": str(exc)}
     return provider.status()
 
 

@@ -1,4 +1,5 @@
 from .kms import (
+    KmsError,
     KmsProvider,
     LocalKmsProvider,
     AwsKmsProvider,
@@ -9,6 +10,7 @@ from .kms import (
 )
 
 __all__ = [
+    "KmsError",
     "KmsProvider",
     "LocalKmsProvider",
     "AwsKmsProvider",
