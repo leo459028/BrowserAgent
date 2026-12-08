@@ -23,7 +23,6 @@ from .errors import (
     ActionFailed,
     ApprovalDenied,
     ApprovalTimeout,
-    AuditUnavailable,
     BudgetExceeded,
     GuardError,
     NavigationBlocked,
@@ -45,6 +44,7 @@ from .ports import (
     Policy,
 )
 from .redaction import Redactor
+from .tracing import action_span
 from .vault import SessionVault
 from .types import (
     SECRET_PLACEHOLDER,
@@ -516,13 +516,17 @@ class GovernedSession:
         await self._drain_background()
         self._raise_if_terminal()
         await self._control_check()
-        cfg = self.config
         self._secrets.update(request.secret_values())
         working = dataclasses.replace(request, url=self._page.url)
 
         # 1. Request: nothing below runs unless this is recorded.
         await self._emit("action.requested", {"request": working.recorded()})
 
+        with action_span(working, self.session_id):
+            return await self._decide_and_execute(working)
+
+    async def _decide_and_execute(self, working: ActionRequest) -> ActionResult:
+        cfg = self.config
         # 2. Budget.
         self._check_budget(working)
         if self._terminal is not None:
