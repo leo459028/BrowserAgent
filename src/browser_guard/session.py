@@ -35,7 +35,16 @@ from .guards import CONTEXT_DEFAULTS, DEFAULT_MASK_SELECTORS, install_dlp_mask, 
 from .policy import RulePolicy
 from .ports import ApprovalGate, ArtifactStore, BrowserProvider, EventSink, Policy
 from .redaction import Redactor
-from .types import ActionRequest, ActionResult, ApprovalOutcome, Decision, SessionState, StoredArtifact, json_safe
+from .types import (
+    ActionRequest,
+    ActionResult,
+    ApprovalOutcome,
+    Decision,
+    Observation,
+    SessionState,
+    StoredArtifact,
+    json_safe,
+)
 
 logger = logging.getLogger("browser_guard.session")
 
@@ -409,6 +418,32 @@ class GovernedSession:
             return await self._store_artifact(
                 "html", redacted.encode("utf-8"), ".html", "text/html; charset=utf-8", unredacted=False
             )
+
+    async def observe(self, *, screenshot: bool = False) -> Observation:
+        """Redacted, untrusted view of the page. Not an action: no policy, no budget."""
+        async with self._lock:
+            await self._drain_background()
+            self._raise_if_terminal()
+            secrets = list(self._secrets)
+            redact = self.config.redactor.text
+            page = self._page
+            snapshot = await page.locator("body").aria_snapshot(timeout=self._timeout_ms())
+            shot = await self._jpeg() if screenshot else None
+            observation = Observation(
+                url=redact(page.url, extra_secrets=secrets),
+                title=redact(await page.title(), extra_secrets=secrets),
+                aria_snapshot=redact(snapshot or "", extra_secrets=secrets),
+                screenshot=shot,
+            )
+            await self._emit(
+                "observation.captured",
+                {"url": observation.url, "title": observation.title,
+                 "aria_snapshot_chars": len(observation.aria_snapshot), "has_screenshot": shot is not None},
+            )
+            return observation
+
+    async def _jpeg(self) -> bytes:
+        return await self._page.screenshot(type="jpeg", quality=65, timeout=self._timeout_ms())
 
     # ----------------------------------------------------------------- the gate
 
