@@ -32,6 +32,7 @@ from .auth import (
     exchange_oidc_code_for_token,
 )
 from .crypto.kms import get_kms_provider, decrypt_session_vault_payload
+from .execution.approval import get_approval_broker
 from .execution.control import ControlUnavailable, get_control_channel
 from .execution.live import get_live_hub
 from .execution.tickets import get_ticket_store, origin_allowed
@@ -40,6 +41,7 @@ from .services.dlp import get_dlp_service
 from .services.federation import get_federation_manager
 
 from .schemas import (
+    ActionApprovalDecision,
     AlertTestDispatchRequest,
     DlqBulkReplayRequest,
     DlqQuarantineRequest,
@@ -1612,6 +1614,16 @@ def abort_task_execution(
     reason = f"Aborted by {actor.email}"
     _send_control(task_id, ControlCommand("abort", {"reason": reason}, operator=actor.email),
                   {"type": "aborted", "reason": reason})
+    # The session holds its lock while it waits for an action approval, so the abort command
+    # would only apply after the decision: resolve a pending approval as denied ("aborted").
+    try:
+        broker = get_approval_broker(get_settings())
+        pending = broker.get_pending(str(task.id))
+        if pending:
+            broker.decide(str(task.id), str(pending.get("request_id")),
+                          {"approved": False, "approver": actor.email, "reason": "aborted"})
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
 
     write_audit(
         session,
@@ -1624,6 +1636,48 @@ def abort_task_execution(
     )
     session.commit()
     return {"aborted": True, "task_id": task_id, "message": "Abort signal dispatched to worker"}
+
+
+@router.get("/v1/tasks/{task_id}/action-approval")
+def get_action_approval(
+    task_id: str,
+    actor: ActorContext = Depends(require_roles("approver", "operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """The action waiting for approval in this task's session (a redacted record), if any."""
+    task = _tenant_task(session, task_id, actor)
+    try:
+        record = get_approval_broker(get_settings()).get_pending(str(task.id))
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
+    if not record:
+        return {"pending": False}
+    return {**record, "pending": True}
+
+
+@router.post("/v1/tasks/{task_id}/action-approval/{request_id}")
+def decide_action_approval(
+    task_id: str,
+    request_id: str,
+    req: ActionApprovalDecision,
+    actor: ActorContext = Depends(require_roles("approver", "admin")),
+    session: Session = Depends(get_session),
+):
+    """Approve or deny the pending action; the decision binds to the displayed request_id."""
+    task = _tenant_task(session, task_id, actor)
+    canonical = str(task.id)
+    outcome = {"approved": bool(req.approved), "approver": actor.email, "reason": req.reason}
+    try:
+        resolved = get_approval_broker(get_settings()).decide(canonical, request_id, outcome)
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
+    if not resolved:
+        raise HTTPException(status_code=409, detail="no pending approval for this request")
+    write_audit(session, actor.tenant_id, actor.email,
+                "task.action_approved" if req.approved else "task.action_denied", "task", canonical,
+                {"request_id": request_id, "reason": req.reason})
+    session.commit()
+    return {"resolved": True, "task_id": canonical, "request_id": request_id, "approved": bool(req.approved)}
 
 
 @router.post("/v1/tasks/{task_id}/live-stream/ticket")

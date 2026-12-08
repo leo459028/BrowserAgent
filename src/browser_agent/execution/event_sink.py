@@ -168,6 +168,10 @@ class SqlAlchemyEventSink:
         elif kind == "navigation.blocked" and bound:
             self.last_error = {"type": "NavigationBlocked", "message": f"navigation blocked: {payload.get('url')}",
                                "step_no": bound[0]}
+        elif kind == "approval.resolved" and not payload.get("approved"):
+            # The core emits no action.failed for a denial or a timeout.
+            self.last_error = {"type": "ApprovalTimeout" if payload.get("timed_out") else "ApprovalDenied",
+                               "message": payload.get("reason"), "step_no": bound[0] if bound else None}
 
         if not bound:
             return
@@ -209,6 +213,17 @@ class SqlAlchemyEventSink:
             row.status = "failed"
             row.error_message = payload.get("reason") or payload.get("url")
             row.completed_at = _now()
+        elif kind == "approval.requested":
+            self._update_output(row, {"approval": {"status": "pending"}})
+        elif kind == "approval.resolved":
+            approved = bool(payload.get("approved"))
+            status = "approved" if approved else ("timed_out" if payload.get("timed_out") else "denied")
+            self._update_output(row, {"approval": {"status": status, "approver": payload.get("approver"),
+                                                   "reason": payload.get("reason")}})
+            if not approved:
+                row.status = "failed"
+                row.error_message = payload.get("reason")
+                row.completed_at = _now()
 
     def _artifact_written(self, event: SessionEvent, payload: dict) -> None:
         artifact_type = payload.get("artifact_type") or "unknown"

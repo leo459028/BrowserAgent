@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -57,6 +58,9 @@ class Settings(BaseSettings):
     live_stream_allowed_origins: str = ""  # comma list; empty = the request's own Host
     self_healing_enabled: bool = True
     self_healing_threshold: float = 0.65
+    # v1.5.1 action-level approval (execution/approval.py): what a healed target needs
+    self_healing_on_heal: str = "allow"  # "allow" | "require_approval" | "deny"
+    action_approval_timeout_seconds: int = 300
 
     # V1.4 雙向即時遠端接管 (HITL)
     remote_takeover_enabled: bool = True
@@ -111,6 +115,14 @@ class Settings(BaseSettings):
 
     worker_record_video_default: bool = True
     scheduler_enabled: bool = True
+
+    @field_validator("self_healing_on_heal")
+    @classmethod
+    def _validate_on_heal(cls, value: str) -> str:
+        normalised = str(value).strip().lower()
+        if normalised not in ("allow", "require_approval", "deny"):
+            raise ValueError("SELF_HEALING_ON_HEAL must be allow, require_approval or deny")
+        return normalised
 
     @property
     def allowlist_domain_set(self) -> set[str]:

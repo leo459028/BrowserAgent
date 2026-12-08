@@ -6,7 +6,17 @@ import logging
 from dataclasses import dataclass
 from typing import Literal
 
-from browser_guard import ActionFailed, AuditUnavailable, GovernedSession, GuardError, NavigationBlocked, SessionAborted, SessionConfig
+from browser_guard import (
+    ActionFailed,
+    ApprovalDenied,
+    ApprovalTimeout,
+    AuditUnavailable,
+    GovernedSession,
+    GuardError,
+    NavigationBlocked,
+    SessionAborted,
+    SessionConfig,
+)
 
 from .event_sink import SqlAlchemyEventSink
 from .plan_steps import step_target, to_action_request
@@ -47,6 +57,13 @@ def _failure(exc: GuardError, sink: SqlAlchemyEventSink) -> dict:
     return error
 
 
+def _aborted_approval(exc: BaseException) -> bool:
+    """An approval resolved as denied by POST /abort (reason "aborted") ends the task aborted."""
+    outcome = getattr(exc, "outcome", None)
+    return (isinstance(exc, ApprovalDenied) and not isinstance(exc, ApprovalTimeout)
+            and getattr(outcome, "reason", None) == "aborted")
+
+
 def _starts_with_goto(plan: list[dict], url: str) -> bool:
     return bool(plan) and plan[0].get("action") == "goto" and step_target(plan[0]) == url
 
@@ -73,7 +90,8 @@ async def run_governed(
                     sink.note_step(step_no, {"dom_summary": f"URL: {gs.state.url}", "browser_engine": engine})
                 await gs.checkpoint()  # a command sent during the last step is applied before the run ends
             except GuardError as exc:
-                if not isinstance(exc, SessionAborted) and not is_infrastructure(exc, sink):
+                if (not isinstance(exc, SessionAborted) and not _aborted_approval(exc)
+                        and not is_infrastructure(exc, sink)):
                     try:  # end-of-run HTML for a deterministic failure, once
                         await gs.capture_html()
                     except Exception as capture_exc:
@@ -87,6 +105,10 @@ async def run_governed(
             return RunOutcome("ok", final_url=gs.state.url, title=observation.title, html=html)
     except SessionAborted as exc:
         return RunOutcome("aborted", abort_reason=exc.reason)
+    except ApprovalDenied as exc:
+        if _aborted_approval(exc):
+            return RunOutcome("aborted", abort_reason=f"Aborted by {exc.outcome.approver}")
+        return RunOutcome("failed", error=_failure(exc, sink))
     except GuardError as exc:
         if is_infrastructure(exc, sink):
             raise

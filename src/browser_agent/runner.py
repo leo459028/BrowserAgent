@@ -17,9 +17,12 @@ from . import models
 from .audit import write_audit
 from .config import get_settings
 from .evaluator import evaluate_execution
+from .execution.approval import BrokerApprovalGate, get_approval_broker
 from .execution.artifacts import AsyncArtifactStore
 from .execution.event_sink import SqlAlchemyEventSink
 from .execution.fencing import LockGuardedControl, RunSuperseded, new_run_id, owns_run
+from .execution.live import get_live_hub
+from .execution.policy import StepApprovalPolicy
 from .execution.session_run import RunOutcome, run_governed
 from .execution.steps import StepTracker
 from .execution.vault import build_session_vault
@@ -127,6 +130,13 @@ class TaskRunner:
             HeuristicLocatorResolver(float(settings.self_healing_threshold))
             if getattr(settings, "self_healing_enabled", True) else None
         )
+        redactor = Redactor(enabled=dlp_enabled and bool(getattr(settings, "dlp_redact_tokens", True)))
+        approval_timeout = float(getattr(settings, "action_approval_timeout_seconds", 300))
+        # The gate redacts its pending record itself: the core hands it the raw request.
+        approval_gate = BrokerApprovalGate(
+            get_approval_broker(settings), task_id=str(task.id), redactor=redactor, tracker=sink.tracker,
+            live_hub=get_live_hub(settings), timeout_seconds=approval_timeout,
+        )
         return SessionConfig(
             allow_domains=sorted(self.allowed_domains),
             session_id=str(task.id),
@@ -139,7 +149,11 @@ class TaskRunner:
             record_trace=bool(metadata.get("record_trace", False)),
             resolver=resolver,
             mask_selectors=mask,
-            redactor=Redactor(enabled=dlp_enabled and bool(getattr(settings, "dlp_redact_tokens", True))),
+            redactor=redactor,
+            policy=StepApprovalPolicy(),
+            approval_gate=approval_gate,
+            approval_timeout_seconds=approval_timeout,
+            on_heal=str(getattr(settings, "self_healing_on_heal", "allow")),
             # Built only when the task uses the vault, so a KMS problem fails session tasks, not every task.
             vault=build_session_vault(self.session_factory, self.artifact_store, settings,
                                       tenant_id=task.tenant_id, task_id=task.id)
