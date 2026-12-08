@@ -21,9 +21,9 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (72 Modules, 488 Tests)
+## Test Suite Catalog (73 Modules, 500 Tests)
 
-The project includes 72 test modules (30 platform modules under `tests/` with 103 tests, 14 `browser_guard` core modules under `tests/core/` with 128 tests, 28 platform-on-core modules under `tests/platform/` with 257 tests), counted with `pytest --collect-only -q` (v1.5.1). Without `TEST_REDIS_URL` the 25 Redis tests are skipped, and without `TEST_VAULT_ADDR` / `TEST_VAULT_TOKEN` the 4 Vault tests (459 run when neither is set). The suite covers edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
+The project includes 73 test modules (30 platform modules under `tests/` with 103 tests, 14 `browser_guard` core modules under `tests/core/` with 128 tests, 29 platform-on-core modules under `tests/platform/` with 269 tests), counted with `pytest --collect-only -q` (v1.5.1). Without `TEST_REDIS_URL` the 27 Redis tests are skipped, and without `TEST_VAULT_ADDR` / `TEST_VAULT_TOKEN` the 4 Vault tests (469 run when neither is set). The suite covers edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
@@ -88,7 +88,7 @@ python examples/governed_session_demo.py
 | `tests/core/test_tracing.py` | One OpenTelemetry span per action without arguments; no-op without `opentelemetry`. |
 | `tests/core/test_demo.py` | `examples/governed_session_demo.py` runs with no infrastructure and writes the expected event log without the demo password. |
 
-## Platform-on-Core Tests (`tests/platform`, 257 Tests)
+## Platform-on-Core Tests (`tests/platform`, 269 Tests)
 
 These tests run the real `TaskRunner`, event sink and adapters against a SQLite database (`tests/platform/conftest.py`: `StaticPool`, UUID compiled as `CHAR(32)`, ARRAY as JSON) and the same local HTTP site as `tests/core` (real Chromium, Firefox for the engine test). No Docker is needed except for the Redis modules (`test_control_live_redis.py`, `test_ticket_store_redis.py`, `test_action_approval_redis.py`) and the Vault module.
 
@@ -141,6 +141,7 @@ docker compose -f docker-compose.vault.yml down
 | `tests/platform/test_action_approval_redis.py` | (v1.5.1) `RedisApprovalBroker`: put / get / clear, TTLs, decision across two instances, first wins, decide after expiry refused, socket timeout above the `BLPOP` slice, unreachable Redis. Skipped unless `TEST_REDIS_URL` is set. |
 | `tests/platform/test_dlp_status.py` | (v1.5.1) `masked_tasks_count` counts the tenant's masked tasks; the removed counters are absent. |
 | `tests/platform/test_db_fixture_isolation.py` | (v1.5.1) The platform `db` fixture gives each session its own connection: a session closed in another thread does not roll back an open transaction. |
+| `tests/platform/test_scheduler_invalid_plan.py` | (v1.5.1) A due schedule whose stored plan no longer validates is skipped with `scheduled_task.skipped` (`invalid_plan`); the other due schedules are still dispatched. |
 | `tests/platform/test_kms_vault_integration.py` | (v1.5.1) Vault KMS provider and session vault against a real Vault dev server (see above). |
 
 Helpers: `tests/platform/runner_helpers.py` (settings, run, plan injection, loaders), `tests/platform/control_live_cases.py` (cases shared by the memory and Redis modules).

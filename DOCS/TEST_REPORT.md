@@ -45,12 +45,27 @@ Started with `ALLOWLIST_DOMAINS=example.com,example.org,api TASK_LOCK_TTL_SECOND
 - `docker-compose.yml` hard-coded `ALLOWLIST_DOMAINS` and `TASK_LOCK_TTL_SECONDS`, so the walkthrough's `.env` change had no effect → `${VAR:-default}` in `fcc4d8a`.
 - Container run failures: `test_get_ticket_store_selects_memory_by_default` read the ambient `RELIABILITY_STORE=redis`; `test_last_step_pause.py` / `test_run_ownership.py` failed about 1 run in 3 (`RunSuperseded` at `session.started`). Root cause, test-only: the platform `db` fixture shared one in-memory SQLite connection across threads, so a polling thread's session close rolled back the runner's uncommitted claim. Per-test file database plus `tests/platform/test_db_fixture_isolation.py` → `bdf8ad0`; 6 consecutive runs green afterwards.
 
+### 4a. Final whole-branch review and fix pass
+
+A fresh reviewer read `16e904d..76abf5b` against the plan and spec. No Critical finding. One Important finding, reproduced on the memory and Redis brokers: a pending-approval record was not tied to the run that created it — after a worker died in an approval wait, a decision for the orphaned request got `200` and `task.action_approved`; and an old run's gate timing out deleted the recovered run's record. Fixed in `10fba92` (tests first): `clear_pending(task_id, request_id)` is compare-and-delete in both brokers, and the reaper expires and clears the lost run's request before it requeues. The same commit adds: `timeout_ms` above `TASK_TIMEOUT_SECONDS` × 1000 → `422`; DLQ replay resets `recovered_count` / `recovery_pending`; the panel shows `Approval state unavailable: …` on a failed lookup; `LIVE_STREAM_TICKET_TTL_SECONDS` and `ACTION_APPROVAL_TIMEOUT_SECONDS` must be > 0.
+
+A scoped re-review of `10fba92` found the panel message stayed after the lookup recovered, and that a stored schedule plan above a lowered `TASK_TIMEOUT_SECONDS` rolled back the whole scheduler batch. Both fixed in `9fb702e` (tests first; the schedule is skipped with `scheduled_task.skipped`, `reason` `invalid_plan`). `test_run_ownership.py::test_superseded_run_leaves_the_task_untouched` failed once under load during the fix pass; it and `test_lock_loss_during_the_run_aborts_it_as_superseded` polled from a thread and now trigger from a sink hook. `9fb702e` was not reviewed separately.
+
+| Check (commit `9fb702e`) | Result |
+| :--- | :--- |
+| `TEST_REDIS_URL=… TEST_VAULT_ADDR=… TEST_VAULT_TOKEN=… pytest -q` (host) | `500 passed, 5 warnings in 488.44s (0:08:08)` |
+| `python -m compileall src tests worker alembic`, `git diff --check 16e904d HEAD` | exit 0, no output |
+| `docker compose up -d --build api worker`, `docker compose exec -T api pytest -q` | `496 passed, 4 skipped, 2 warnings in 415.69s (0:06:55)` |
+
+The `/operations` walkthrough in section 3 was run before these two commits and was not repeated after them.
+
 ### 5. Known limits
 
 - `secret` hides a value in events, audits and the approval panel, not in the stored plan (`metadata.plan`, step `input_data`).
 - A late approval decision landing within milliseconds of the core's approval timeout can get `200` while the step is recorded as timed out.
 - The action in flight when a run loses its lock may still complete on the target site.
 - The page title still reads `Browser Agent v1.4 Operations Center`.
+- Left for a follow-up by the final review: the `task.live_stream_denied` audit is a synchronous database write on the event loop with no rate cap; in memory mode with several processes the reaper can requeue a running task (Compose, K8s and Helm use Redis); the ticket store and reliability store Redis clients have no socket timeout; Step Replay does not show the approval wait time; the reaper closes a lost approval while holding the task row lock; the manual sweep has no tenant-scope test.
 - `.env.production.example` keeps `APP_VERSION=1.2.0` (constrained by `tests/test_v11_compose_config.py`).
 
 ---

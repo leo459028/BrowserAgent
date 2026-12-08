@@ -278,6 +278,6 @@ The `audit_logs` table records an append-only timeline of operational events:
 | `task.action_approved` / `task.action_denied` | (v1.5.1) An approver decided a pending action (`payload.request_id`, `payload.reason`). |
 | `task.queue_publish_failed` | The queue message for an approve or DLQ replay could not be published after the commit; the task returned to `pending_approval` / `failed` (`payload.error`, `payload.reverted_to`). |
 | `scheduled_task.created` / `scheduled_task.updated` | Cron schedule registered or modified. |
-| `scheduled_task.triggered` / `scheduled_task.manual_triggered` / `scheduled_task.skipped` | Cron dispatcher run, **Run Now**, or a run skipped by the concurrency policy. |
+| `scheduled_task.triggered` / `scheduled_task.manual_triggered` / `scheduled_task.skipped` | Cron dispatcher run, **Run Now**, or a run skipped: by the concurrency policy (`reason` `concurrency_skip_active_task_exists`) or because the stored plan no longer validates (`reason` `invalid_plan`, with `errors`; v1.5.1). |
 | `session.revoked` | Browser credentials marked revoked in vault. |
 | `alert.dispatched` | Outbound test notification sent to the alert webhook. |
