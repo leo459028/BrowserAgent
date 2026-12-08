@@ -33,12 +33,14 @@ from .errors import (
 from .events import EventRecorder, InMemoryEventSink
 from .guards import CONTEXT_DEFAULTS, DEFAULT_MASK_SELECTORS, install_dlp_mask, install_network_guard, navigation_allowed
 from .policy import RulePolicy
-from .ports import ApprovalGate, ArtifactStore, BrowserProvider, EventSink, Policy
+from .ports import ApprovalGate, ArtifactStore, BrowserProvider, ControlChannel, EventSink, FrameSink, Policy
 from .redaction import Redactor
 from .types import (
+    SECRET_PLACEHOLDER,
     ActionRequest,
     ActionResult,
     ApprovalOutcome,
+    ControlCommand,
     Decision,
     Observation,
     SessionState,
@@ -80,6 +82,9 @@ class SessionConfig:
     viewport: tuple[int, int] = (1440, 900)
     labels: dict[str, str] = field(default_factory=dict)
     session_id: str | None = None
+    control: ControlChannel | None = None
+    frame_sink: FrameSink | None = None
+    pause_timeout_seconds: float = 300.0
 
     def __post_init__(self) -> None:
         if isinstance(self.allow_domains, (str, bytes)):
@@ -521,8 +526,107 @@ class GovernedSession:
         # 7. Execute and record.
         return await self._execute(executor, working, healed)
 
+    async def checkpoint(self) -> None:
+        """Apply pending control commands now, outside an action."""
+        async with self._lock:
+            await self._drain_background()
+            self._raise_if_terminal()
+            await self._control_check()
+
     async def _control_check(self) -> None:
-        """Apply pending control commands before an action (see the control task)."""
+        """Apply pending control commands in arrival order; block while paused."""
+        channel = self.config.control
+        if channel is None:
+            return
+        queue = list(await channel.receive(self.session_id, 0))
+        paused = False
+        paused_at = 0.0
+        while True:
+            while queue:
+                command = queue.pop(0)
+                if command.type == "abort":
+                    await self._abort(str(command.payload.get("reason") or "operator"), command.operator)
+                elif command.type == "pause":
+                    if not paused:
+                        paused, paused_at = True, time.monotonic()
+                        await self._emit(
+                            "control.paused",
+                            {"operator": command.operator, "reason": command.payload.get("reason", "")},
+                        )
+                elif command.type == "resume":
+                    if paused:
+                        paused = False
+                        await self._emit(
+                            "control.resumed",
+                            {"operator": command.operator,
+                             "duration_seconds": round(time.monotonic() - paused_at, 3)},
+                        )
+                elif command.type == "human_action" and paused:
+                    await self._human_action(command)
+                    await self._publish_frame(paused=True, request_id=None)
+            if not paused:
+                return
+            remaining = self.config.pause_timeout_seconds - (time.monotonic() - paused_at)
+            if remaining <= 0:
+                await self._abort("pause_timeout", None)
+            queue = list(await channel.receive(self.session_id, min(0.3, remaining)))
+
+    async def _abort(self, reason: str, operator: str | None) -> None:
+        self._terminal = SessionAborted(f"session aborted: {reason}", reason=reason)
+        self._end_status = "aborted"
+        await self._emit("control.aborted", {"reason": reason, "operator": operator})
+        self._raise_if_terminal()
+
+    async def _human_action(self, command: ControlCommand) -> None:
+        """Run an operator's input. Recorded and bound by context guards; RulePolicy is not consulted."""
+        payload = command.payload or {}
+        action = payload.get("action")
+        page = self._page
+        record: dict[str, Any] = {"action": action, "operator": command.operator, "source": "human"}
+        try:
+            if action == "click":
+                x, y = float(payload["x"]), float(payload["y"])
+                record.update(x=x, y=y)
+                record["element"] = await page.evaluate(
+                    """([x, y]) => {
+                        const el = document.elementFromPoint(x, y);
+                        if (!el) return null;
+                        return { tag: el.tagName.toLowerCase(), id: el.id || "",
+                                 text: (el.innerText || "").trim().slice(0, 80) };
+                    }""",
+                    [x, y],
+                )
+                await page.mouse.click(x, y)
+            elif action == "type":
+                text = str(payload.get("text", ""))
+                if text:
+                    self._secrets.add(text)
+                record.update(text=SECRET_PLACEHOLDER, text_length=len(text))
+                await page.keyboard.type(text)
+            elif action == "press":
+                record["key"] = str(payload.get("key", ""))
+                await page.keyboard.press(record["key"])
+            elif action == "scroll":
+                dx, dy = float(payload.get("delta_x", 0)), float(payload.get("delta_y", 0))
+                record.update(delta_x=dx, delta_y=dy)
+                await page.mouse.wheel(dx, dy)
+            else:
+                record["error"] = "unsupported action"
+        except Exception as exc:
+            record["error"] = f"{type(exc).__name__}: {exc}"
+        await self._emit("human.action", record)
+        self.state.url = page.url
+
+    async def _publish_frame(self, *, paused: bool, request_id: str | None) -> None:
+        sink = self.config.frame_sink
+        if sink is None or self._page is None:
+            return
+        try:
+            jpeg = await self._jpeg()
+            await sink.publish(self.session_id, jpeg, {"url": self._page.url, "paused": paused,
+                                                       "request_id": request_id})
+        except Exception as exc:
+            logger.warning("session %s: frame not published: %s", self.session_id, exc)
 
     def _check_budget(self, request: ActionRequest) -> None:
         cfg = self.config
@@ -651,7 +755,8 @@ class GovernedSession:
         )
 
     async def _after_action(self, request: ActionRequest | None) -> None:
-        """Hook run after each completed or failed action (frames are published here)."""
+        """Run after each completed or failed action: publish a live frame."""
+        await self._publish_frame(paused=False, request_id=request.id if request else None)
 
     async def _fail(self, request: ActionRequest, exc: Exception, started: float, *, blocked: bool = False):
         secrets = [*self._secrets, *request.secret_values()]
