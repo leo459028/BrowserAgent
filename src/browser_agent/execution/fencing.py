@@ -29,11 +29,16 @@ def new_run_id() -> str:
     return uuid.uuid4().hex
 
 
-def owns_run(session: Session, task_id: uuid.UUID, run_id: str) -> bool:
-    """True when the task still carries run_id; read with a fresh SELECT, not the identity map."""
-    metadata = session.execute(
-        select(models.Task.metadata_).where(models.Task.id == task_id)
-    ).scalar_one_or_none()
+def owns_run(session: Session, task_id: uuid.UUID, run_id: str, *, for_update: bool = False) -> bool:
+    """True when the task still carries run_id; read with a fresh SELECT, not the identity map.
+
+    ``for_update`` locks the task row until the session's transaction ends (ignored by SQLite),
+    so a write committed in that transaction is fenced by this check.
+    """
+    statement = select(models.Task.metadata_).where(models.Task.id == task_id)
+    if for_update:
+        statement = statement.with_for_update()
+    metadata = session.execute(statement).scalar_one_or_none()
     reliability = (metadata or {}).get("reliability") or {}
     return reliability.get("run_id") == run_id
 

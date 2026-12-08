@@ -141,6 +141,11 @@ def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, 
     lost = heartbeat[1] if heartbeat is not None else None
     try:
         for attempt in range(1, max_attempts + 1):
+            if lost is not None and lost.is_set():
+                # The lock may already belong to a recovery: do not claim the task again.
+                logger.warning("task lock lost before attempt; stopping",
+                               extra={"task_id": str(task_id), "attempt": attempt})
+                return
             try:
                 run_task(task_id, mark_failed_on_error=False, attempt=attempt, lock_lost=lost)
                 return

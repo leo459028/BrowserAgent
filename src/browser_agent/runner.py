@@ -72,6 +72,7 @@ class TaskRunner:
         self.frame_sink = frame_sink
         self.attempt = attempt
         self.lock_lost = lock_lost
+        self.run_id: str | None = None
 
     # ----------------------------------------------------------------- planning
 
@@ -155,16 +156,26 @@ class TaskRunner:
 
     def run(self, task: models.Task) -> dict:
         started = time.monotonic()
+        self.run_id = None
+        plan_error: PlanValidationError | None = None
         try:
             plan = self._build_plan(task)
         except PlanValidationError as exc:
+            plan_error = exc
+        if self.lock_lost is not None and self.lock_lost.is_set():
+            # The lock went while planning (or before): never claim the task.
+            task_id, tenant_id = task.id, task.tenant_id
+            self.session.rollback()
+            self._discard(task_id, tenant_id, None, "lock_lost")
+        if plan_error is not None:
             return self._failed(task, {"type": "PlanValidationError",
-                                       "message": f"invalid caller plan: {exc.errors}", "step_no": None}, started)
+                                       "message": f"invalid caller plan: {plan_error.errors}", "step_no": None},
+                                started)
 
         set_task_status_with_audit(self.session, task, "executing", action="task.execution_started",
                                    actor=self.worker_actor, payload={"attempt": self.attempt})
         task.started_at = datetime.now(timezone.utc)
-        run_id = new_run_id()
+        run_id = self.run_id = new_run_id()
         metadata = dict(task.metadata_ or {})
         metadata["reliability"] = {**(metadata.get("reliability") or {}), "attempt": self.attempt, "run_id": run_id}
         task.metadata_ = metadata
@@ -222,12 +233,35 @@ class TaskRunner:
                 if owns_run(s, task.id, run_id):
                     return
             reason = "superseded"
+        self._discard(task.id, task.tenant_id, run_id, reason, cause)
+
+    def _commit_owned(self, task: models.Task) -> None:
+        """Commit the run's final write only if the task still carries this run's run_id.
+
+        The check locks the task row (SELECT ... FOR UPDATE) in the same transaction as the write,
+        so a recovery that clears run_id either lands first (and this write is dropped) or waits.
+        """
+        if self.run_id is None:
+            self.session.commit()
+            return
+        with self.session.no_autoflush:  # read the stored row, not this session's pending write
+            owned = owns_run(self.session, task.id, self.run_id, for_update=True)
+        if owned:
+            self.session.commit()
+            return
+        task_id, tenant_id = task.id, task.tenant_id
+        self.session.rollback()
+        self._discard(task_id, tenant_id, self.run_id, "superseded")
+
+    def _discard(self, task_id: uuid.UUID, tenant_id: uuid.UUID, run_id: str | None, reason: str,
+                 cause: BaseException | None = None) -> None:
+        """Write one task.stale_run_discarded audit row in a fresh session and raise RunSuperseded."""
         with self.session_factory() as s:
-            write_audit(s, task.tenant_id, self.worker_actor, "task.stale_run_discarded", "task", str(task.id),
+            write_audit(s, tenant_id, self.worker_actor, "task.stale_run_discarded", "task", str(task_id),
                         {"run_id": run_id, "attempt": self.attempt, "reason": reason})
             s.commit()
-        logger.warning("task %s: run %s discarded (%s)", task.id, run_id, reason)
-        raise RunSuperseded(f"task {task.id}: run {run_id} discarded ({reason})") from cause
+        logger.warning("task %s: run %s discarded (%s)", task_id, run_id, reason)
+        raise RunSuperseded(f"task {task_id}: run {run_id} discarded ({reason})") from cause
 
     def _finish(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
                 started: float) -> dict:
@@ -245,7 +279,7 @@ class TaskRunner:
         self.session.add(task)
         write_audit(self.session, task.tenant_id, self.worker_actor, "task.aborted", "task", str(task.id),
                     {"reason": outcome.abort_reason, "attempt": self.attempt, "correlation_id": task.correlation_id})
-        self.session.commit()
+        self._commit_owned(task)
         return task.metadata_
 
     def _failed(self, task: models.Task, error: dict, started: float) -> dict:
@@ -264,7 +298,7 @@ class TaskRunner:
                           "error": {"type": error.get("type"), "message": error.get("message"),
                                     "step_no": error.get("step_no")}}
         self.session.add(task)
-        self.session.commit()
+        self._commit_owned(task)
         return task.metadata_
 
     def _complete(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
@@ -321,6 +355,7 @@ class TaskRunner:
         write_audit(self.session, task.tenant_id, self.worker_actor,
                     "task.completed" if final_status == "completed" else "task.review_required", "task", str(task.id),
                     {"status": final_status, "correlation_id": task.correlation_id})
+        self._commit_owned(task)
         TASK_EXECUTED.inc()
         TASK_DURATION.observe(time.monotonic() - started)
         return task.metadata_

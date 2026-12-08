@@ -120,7 +120,8 @@ class SqlAlchemyEventSink:
     # ----------------------------------------------------------------- port
 
     async def emit(self, event: SessionEvent) -> None:
-        if self.run_id is not None and not owns_run(self._session, self.task_id, self.run_id):
+        # The row lock lasts until this event's commit, so the event's rows are fenced by the check.
+        if self.run_id is not None and not owns_run(self._session, self.task_id, self.run_id, for_update=True):
             self._session.rollback()
             raise RunSuperseded(f"task {self.task_id}: run {self.run_id} no longer owns the task")
         payload = event.payload or {}
