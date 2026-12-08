@@ -27,3 +27,18 @@ async def test_observation_never_contains_a_secret_echoed_by_the_page(make_sessi
     await gs.raw_page().evaluate("document.querySelector('#leak').textContent = 'echo hunter2-s3cret'")
     obs = await gs.observe()
     assert "hunter2-s3cret" not in obs.aria_snapshot
+
+
+@pytest.mark.all_engines
+async def test_masked_field_values_never_reach_observations_or_html(make_session, site):
+    # A password typed without secret=True (raw page, autofill, site prefill) is still masked.
+    gs = await make_session()
+    await gs.goto(site.allowed + "/index.html")
+    # Relabel so the password_kv regex cannot catch the value by accident.
+    await gs.raw_page().evaluate("document.querySelector('#pass').setAttribute('aria-label', 'PIN code')")
+    await gs.raw_page().fill("#pass", "typed-raw-pw-77")
+    await gs.raw_page().frame_locator("#f").locator("#fpass").fill("frame-pw-88")
+    obs = await gs.observe()
+    html = (await gs.config.artifact_store.read((await gs.capture_html()).uri)).decode()
+    for value in ["typed-raw-pw-77", "frame-pw-88"]:
+        assert value not in obs.aria_snapshot and value not in html

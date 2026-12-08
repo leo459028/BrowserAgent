@@ -465,6 +465,7 @@ class GovernedSession:
         """Store the redacted HTML of the page. Not an action: no policy, no budget."""
         async with self._lock:
             self._raise_if_terminal()
+            await self._collect_masked_values()
             html = await self._page.content()
             redacted = self.config.redactor.text(html, extra_secrets=list(self._secrets))
             return await self._store_artifact(
@@ -476,6 +477,7 @@ class GovernedSession:
         async with self._lock:
             await self._drain_background()
             self._raise_if_terminal()
+            await self._collect_masked_values()
             secrets = list(self._secrets)
             redact = self.config.redactor.text
             page = self._page
@@ -493,6 +495,23 @@ class GovernedSession:
                  "aria_snapshot_chars": len(observation.aria_snapshot), "has_screenshot": shot is not None},
             )
             return observation
+
+    async def _collect_masked_values(self) -> None:
+        """Treat the current values of masked fields (passwords, card numbers...) in every
+        frame as secrets, whether or not they were typed through a secret argument: an
+        accessibility snapshot reports input values in plain text."""
+        selectors = ", ".join(self.config.mask_selectors)
+        if not selectors or self._page is None:
+            return
+        for frame in self._page.frames:
+            try:
+                values = await frame.evaluate(
+                    "sel => Array.from(document.querySelectorAll(sel)).map(e => e.value).filter(v => v)", selectors
+                )
+            except Exception as exc:  # detached or navigating frame
+                logger.debug("session %s: masked values not read from a frame: %s", self.session_id, exc)
+                continue
+            self._secrets.update(v for v in values or [] if isinstance(v, str) and v)
 
     async def _jpeg(self) -> bytes:
         return await self._page.screenshot(type="jpeg", quality=65, timeout=self._timeout_ms())
