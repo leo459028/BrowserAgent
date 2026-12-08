@@ -1621,7 +1621,8 @@ def abort_task_execution(
         pending = broker.get_pending(str(task.id))
         if pending:
             broker.decide(str(task.id), str(pending.get("request_id")),
-                          {"approved": False, "approver": actor.email, "reason": "aborted"})
+                          # "aborted": True is the reserved marker the decision route never sets.
+                          {"approved": False, "approver": actor.email, "reason": "aborted", "aborted": True})
     except ControlUnavailable:
         raise HTTPException(status_code=503, detail="control channel unavailable")
 

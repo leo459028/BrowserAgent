@@ -143,7 +143,27 @@ def test_abort_with_pending_record_denies_it_as_aborted(client, broker, task, mo
     assert r.status_code == 200
     import asyncio
     outcome = asyncio.run(broker.wait_decision(str(task.id), "req-1", 1))
-    assert outcome == {"approved": False, "approver": "op@example.com", "reason": "aborted"}
+    assert outcome == {"approved": False, "approver": "op@example.com", "reason": "aborted", "aborted": True}
+
+
+def test_second_decision_is_409(client, broker, task, fake_session):
+    broker.put_pending(str(task.id), _record(), 60)
+    first = client.post(f"/v1/tasks/{task.id}/action-approval/req-1", headers=headers("approver", "a@example.com"),
+                        json={"approved": True})
+    second = client.post(f"/v1/tasks/{task.id}/action-approval/req-1", headers=headers("admin", "b@example.com"),
+                         json={"approved": False, "reason": "no"})
+    assert first.status_code == 200 and second.status_code == 409
+    assert [a.action for a in _audits(fake_session)] == ["task.action_approved"]
+
+
+def test_decision_route_never_sets_the_abort_marker(client, broker, task):
+    broker.put_pending(str(task.id), _record(), 60)
+    r = client.post(f"/v1/tasks/{task.id}/action-approval/req-1", headers=headers("approver", "a@example.com"),
+                    json={"approved": False, "reason": "aborted", "aborted": True})
+    assert r.status_code == 200
+    import asyncio
+    outcome = asyncio.run(broker.wait_decision(str(task.id), "req-1", 1))
+    assert "aborted" not in outcome and outcome["reason"] == "aborted"
 
 
 def test_abort_without_pending_record_still_works(client, broker, task, monkeypatch):

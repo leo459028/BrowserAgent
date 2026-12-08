@@ -1,5 +1,6 @@
 """Action-level approval through the core ApprovalGate (memory broker, real browser)."""
 
+import asyncio
 import json
 import threading
 import time
@@ -9,7 +10,9 @@ from sqlalchemy import select
 
 import browser_agent.runner as runner_module
 from browser_agent import models
-from browser_agent.execution.approval import MemoryApprovalBroker
+from browser_agent.execution.approval import BrokerApprovalGate, MemoryApprovalBroker
+from browser_agent.execution.steps import StepTracker
+from browser_guard import ActionRequest, Decision, Redactor
 from browser_agent.execution.control import ControlUnavailable
 from browser_agent.planner import CALLER_PLANNER_METADATA
 from tests.platform.runner_helpers import audit_actions, default_settings, goto, load, run
@@ -144,6 +147,7 @@ def test_pending_record_hides_secret_value(db, seed_task, site, broker):
     decider = _run_with(db, task_id, site, broker, _approve())
     record = decider.records[0]
     assert record["value"] == "[SECRET]" and secret not in json.dumps(record)
+    assert record["value_length"] == len(secret)
     assert secret not in json.dumps(broker.put_calls)
     payloads = _audit_payloads(db, task_id)
     assert any(action == "guard.action.requested" for action, _ in payloads)
@@ -164,10 +168,66 @@ def test_abort_during_wait_ends_aborted(db, seed_task, site, broker):
     plan = [goto(site), {"action": "fill", "target": "#user", "value": "alice", "require_approval": True},
             {"action": "screenshot"}]
     task_id = seed_task(db, metadata=_caller(plan))
-    _run_with(db, task_id, site, broker, {"approved": False, "approver": "op@example.com", "reason": "aborted"})
+    # The outcome POST /abort writes: "aborted": True is the reserved marker.
+    _run_with(db, task_id, site, broker,
+              {"approved": False, "approver": "op@example.com", "reason": "aborted", "aborted": True})
     task, steps = load(db, task_id)
     assert task.status == "aborted" and task.metadata_["abort_reason"].startswith("Aborted by")
     assert "task.aborted" in audit_actions(db, task_id) and steps[2].status == "created"
+
+
+def test_approver_reason_aborted_still_fails_the_task(db, seed_task, site, broker):
+    plan = [goto(site), {"action": "fill", "target": "#user", "value": "alice", "require_approval": True}]
+    task_id = seed_task(db, metadata=_caller(plan))
+    # What the decision route writes: it never sets the "aborted" marker, whatever the reason.
+    _run_with(db, task_id, site, broker, {"approved": False, "approver": APPROVER, "reason": "aborted"})
+    task, _ = load(db, task_id)
+    assert task.status == "failed" and task.metadata_["error"]["type"] == "ApprovalDenied"
+
+
+def test_second_decision_is_refused():
+    broker = MemoryApprovalBroker()
+    broker.put_pending("t1", {"request_id": "r1"}, 60)
+    assert broker.decide("t1", "r1", {"approved": True, "approver": "a", "reason": ""}) is True
+    assert broker.decide("t1", "r1", {"approved": False, "approver": "b", "reason": "no"}) is False
+    outcome = asyncio.run(broker.wait_decision("t1", "r1", 0))
+    assert outcome["approver"] == "a" and asyncio.run(broker.wait_decision("t1", "r1", 0)) is None
+
+
+def test_decision_after_the_gate_timed_out_is_refused():
+    broker = MemoryApprovalBroker()
+    gate = BrokerApprovalGate(broker, task_id="t1", redactor=Redactor(), tracker=StepTracker(), live_hub=None,
+                              timeout_seconds=0.3)
+    request = ActionRequest(kind="click", target="#go")
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(gate.request(request, Decision("require_approval", reason="r"), None))
+    assert broker.get_pending("t1") is None
+    broker.put_pending("t1", {"request_id": request.id}, 60)  # even a record still in place: closed
+    assert broker.decide("t1", request.id, {"approved": True, "approver": "a", "reason": ""}) is False
+
+
+class LateDecisionBroker(MemoryApprovalBroker):
+    """The first wait ends empty-handed while a decision lands just before the gate closes the request."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = 0
+
+    async def wait_decision(self, task_id, request_id, timeout):
+        self.waits += 1
+        if self.waits == 1:
+            assert self.decide(task_id, request_id, {"approved": True, "approver": "late", "reason": ""})
+            return None
+        return await super().wait_decision(task_id, request_id, timeout)
+
+
+def test_decision_that_won_the_race_with_the_timeout_is_honoured():
+    broker = LateDecisionBroker()
+    gate = BrokerApprovalGate(broker, task_id="t1", redactor=Redactor(), tracker=StepTracker(), live_hub=None,
+                              timeout_seconds=1)
+    outcome = asyncio.run(gate.request(ActionRequest(kind="click", target="#go"),
+                                       Decision("require_approval", reason="r"), None))
+    assert outcome.approved is True and outcome.approver == "late"
 
 
 def test_decision_for_old_request_id_is_rejected():  # Review Focus 2
@@ -225,3 +285,23 @@ def test_broker_failure_during_wait_fails_the_task_within_timeout(db, seed_task,
     assert "ControlUnavailable" in task.metadata_["error"]["message"]
     assert elapsed < timeout + 5
     assert failing.get_pending(str(task_id)) is None
+
+
+class BlockingClearBroker(MemoryApprovalBroker):
+    def clear_pending(self, task_id):
+        time.sleep(10)  # a stalled Redis
+        super().clear_pending(task_id)
+
+
+def test_blocking_clear_pending_does_not_hold_the_task(db, seed_task, site, monkeypatch):  # Review Focus 5
+    blocking = BlockingClearBroker()
+    monkeypatch.setattr(runner_module, "get_approval_broker", lambda settings=None: blocking)
+    plan = [goto(site), {"action": "fill", "target": "#user", "value": "alice", "require_approval": True}]
+    task_id = seed_task(db, metadata=_caller(plan))
+    timeout = 3
+    started = time.monotonic()
+    run(db, task_id, site, settings=default_settings(action_approval_timeout_seconds=timeout))
+    elapsed = time.monotonic() - started
+    task, _ = load(db, task_id)
+    assert task.status == "failed" and task.metadata_["error"]["type"] == "ApprovalTimeout"
+    assert elapsed < timeout + 8, elapsed  # the 10 s clear would push it past
