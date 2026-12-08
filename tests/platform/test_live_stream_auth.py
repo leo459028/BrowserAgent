@@ -11,7 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 import browser_agent.api as api
 from browser_agent import models
 from browser_agent.auth import LOCAL_DEV_TENANT_ID, ActorContext, create_access_token
-from browser_agent.config import get_settings
+from browser_agent.config import Settings, get_settings
 from browser_agent.execution import tickets
 from browser_agent.execution.control import ControlUnavailable
 from browser_agent.execution.live import MemoryLiveHub
@@ -135,8 +135,10 @@ def test_ticket_expires():
     assert s.consume(ticket) is None
 
 
-def test_get_ticket_store_selects_memory_by_default():
-    assert isinstance(tickets.get_ticket_store(get_settings()), MemoryTicketStore)
+def test_get_ticket_store_selects_memory_by_default(monkeypatch):
+    # The default, not the ambient environment (the api container sets RELIABILITY_STORE=redis).
+    monkeypatch.delenv("RELIABILITY_STORE", raising=False)
+    assert isinstance(tickets.get_ticket_store(Settings(_env_file=None)), MemoryTicketStore)
 
 
 def test_socket_without_ticket_is_closed_4401_and_audited(client, store, memory_hub, session, task):

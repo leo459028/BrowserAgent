@@ -1,4 +1,4 @@
-"""Shared fixtures for platform tests: an in-memory SQLite database, a task seeder and the local site."""
+"""Shared fixtures for platform tests: a per-test SQLite database, a task seeder and the local site."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY, UUID as PG_UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from browser_agent import models
 from browser_agent.db import Base
@@ -38,8 +37,11 @@ _TABLES = ["tenants", "users", "skills", "scheduled_tasks", "tasks", "task_steps
 
 
 @pytest.fixture
-def db():
-    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+def db(tmp_path):
+    # A file database, so each session gets its own connection as on PostgreSQL. A shared in-memory
+    # connection (StaticPool) let a session closed in a test thread roll back the runner's open
+    # transaction, e.g. its claim (status executing, metadata.reliability.run_id).
+    engine = create_engine(f"sqlite:///{tmp_path / 'platform.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine, tables=[Base.metadata.tables[name] for name in _TABLES])
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True, expire_on_commit=False)
     with factory() as s:
