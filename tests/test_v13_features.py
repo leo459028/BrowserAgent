@@ -14,7 +14,12 @@ from browser_agent.crypto.kms import (
     encrypt_session_vault_payload,
     decrypt_session_vault_payload,
 )
-from browser_agent.services.live_telemetry import LiveTelemetryBroadcaster, ExecutionAbortedException
+import asyncio
+
+from browser_agent.execution.control import MemoryControlChannel
+from browser_agent.execution.live import MemoryLiveHub
+from browser_agent.execution.steps import StepTracker
+from browser_guard import ControlCommand
 from browser_agent.auth import (
     generate_oidc_pkce,
     build_oidc_auth_url,
@@ -169,24 +174,29 @@ def test_multi_priority_queue_routing_high_and_batch():
 # --- 4. Live Telemetry & Abort 測試 ---
 
 def test_live_telemetry_broadcaster_publish_and_abort():
-    broadcaster = LiveTelemetryBroadcaster()
+    """Retargeted (v1.5.0): frames go through MemoryLiveHub, abort through MemoryControlChannel."""
+    hub = MemoryLiveHub()
+    hub.tracker = StepTracker()
+    hub.tracker.bind("r1", 1, "click")
     task_id = str(uuid.uuid4())
 
     # 發布畫面幀
     test_frame = b"fake_jpeg_binary_bytes_12345"
-    broadcaster.publish_frame(task_id, test_frame, step_no=1, action="click", url="https://example.com")
+    asyncio.run(hub.publish(task_id, test_frame, {"url": "https://example.com", "paused": False, "request_id": "r1"}))
 
-    latest = broadcaster.get_latest_frame(task_id)
+    latest = hub.latest_frame(task_id)
     assert latest is not None
     assert latest["task_id"] == task_id
     assert latest["step_no"] == 1
     assert "data:image/jpeg;base64," in latest["data"]
 
-    # Abort 標記與查詢
-    assert broadcaster.is_aborted(task_id) is False
-    broadcaster.request_abort(task_id, reason="Emergency cancel")
-    assert broadcaster.is_aborted(task_id) is True
-    assert broadcaster.get_abort_info(task_id)["reason"] == "Emergency cancel"
+    # Abort 指令下發與查詢
+    channel = MemoryControlChannel()
+    assert asyncio.run(channel.receive(task_id, 0)) == []
+    channel.send(task_id, ControlCommand("abort", {"reason": "Emergency cancel"}))
+    commands = asyncio.run(channel.receive(task_id, 0))
+    assert [c.type for c in commands] == ["abort"]
+    assert commands[0].payload["reason"] == "Emergency cancel"
 
 
 # --- 5. OIDC PKCE & Auth Code 流程測試 ---
@@ -374,10 +384,11 @@ def test_task_abort_api_and_broadcaster_event():
     assert abort_resp.status_code == 200
     assert abort_resp.json()["aborted"] is True
 
-    # 驗證 Broadcaster 收到 abort 標記
-    from browser_agent.services.live_telemetry import get_telemetry_broadcaster
-    broadcaster = get_telemetry_broadcaster()
-    assert broadcaster.is_aborted(str(task_id)) is True
+    # 驗證 Control Channel 收到 abort 指令 (memory mode: the process-wide channel)
+    from browser_agent.execution.control import get_control_channel
+    commands = asyncio.run(get_control_channel(get_settings()).receive(str(task_id), 0))
+    assert [c.type for c in commands] == ["abort"]
+    assert commands[0].payload["reason"] == "Aborted by ops@example.com"
 
 
 def test_session_validate_api_endpoint():

@@ -30,7 +30,9 @@ from .auth import (
     exchange_oidc_code_for_token,
 )
 from .crypto.kms import get_kms_provider, decrypt_session_vault_payload
-from .services.live_telemetry import get_telemetry_broadcaster
+from .execution.control import ControlUnavailable, get_control_channel
+from .execution.live import get_live_hub
+from browser_guard import ControlCommand
 from .services.dlp import get_dlp_service
 from .services.federation import get_federation_manager
 
@@ -1451,11 +1453,24 @@ def get_task_live_frame(
     actor: ActorContext = Depends(require_roles("creator", "approver", "operator", "admin")),
 ):
     """取得執行中任務的最新單一畫面幀（供輪詢或降級檢視）"""
-    broadcaster = get_telemetry_broadcaster()
-    frame = broadcaster.get_latest_frame(task_id)
+    try:
+        frame = get_live_hub(get_settings()).latest_frame(task_id)
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
     if not frame:
         return {"task_id": task_id, "frame_available": False, "message": "No active live frame"}
     return {"task_id": task_id, "frame_available": True, **frame}
+
+
+def _send_control(task_id: str, command: ControlCommand, event: dict | None = None) -> None:
+    """Deliver an operator command to the task's session (and an event to live viewers), or 503."""
+    settings = get_settings()
+    try:
+        get_control_channel(settings).send(task_id, command)
+        if event is not None:
+            get_live_hub(settings).publish_event(task_id, {"task_id": task_id, "timestamp": time.time(), **event})
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
 
 
 @router.post("/v1/tasks/{task_id}/abort")
@@ -1469,8 +1484,9 @@ def abort_task_execution(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.request_abort(task_id, reason=f"Aborted by {actor.email}")
+    reason = f"Aborted by {actor.email}"
+    _send_control(task_id, ControlCommand("abort", {"reason": reason}, operator=actor.email),
+                  {"type": "aborted", "reason": reason})
 
     write_audit(
         session,
@@ -1489,20 +1505,22 @@ def abort_task_execution(
 async def task_live_stream(websocket: WebSocket, task_id: str):
     """WebSocket 雙向/低延遲畫面幀廣播端點"""
     await websocket.accept()
-    broadcaster = get_telemetry_broadcaster()
-    queue = await broadcaster.subscribe(task_id)
+    stream = get_live_hub(get_settings()).subscribe(task_id)
     try:
-        while True:
-            payload = await queue.get()
+        async for payload in stream:
             await websocket.send_json(payload)
             if payload.get("type") == "aborted":
                 break
+        await websocket.close()
+    except ControlUnavailable as exc:
+        logger.warning("Live stream for task %s unavailable: %s", task_id, exc)
+        await websocket.close(code=1011)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
         logger.debug("Live stream websocket client closed: %s", exc)
     finally:
-        await broadcaster.unsubscribe(task_id, queue)
+        await stream.aclose()
 
 
 # --- V1.4 雙向即時遠端接管 (HITL) 端點 ---
@@ -1519,8 +1537,7 @@ def interact_with_task(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.queue_action(task_id, req.model_dump())
+    _send_control(task_id, ControlCommand("human_action", req.model_dump(), operator=actor.email))
     return {"queued": True, "task_id": task_id, "action": req.action}
 
 
@@ -1536,8 +1553,8 @@ def pause_task_for_hitl(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.pause_task(task_id, operator=actor.email, reason=req.reason)
+    _send_control(task_id, ControlCommand("pause", {"reason": req.reason}, operator=actor.email),
+                  {"type": "takeover_state", "paused": True, "operator": actor.email, "reason": req.reason})
 
     write_audit(
         session,
@@ -1563,8 +1580,8 @@ def resume_task_after_hitl(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.resume_task(task_id, operator=actor.email)
+    _send_control(task_id, ControlCommand("resume", {}, operator=actor.email),
+                  {"type": "takeover_state", "paused": False, "operator": actor.email})
 
     write_audit(
         session,

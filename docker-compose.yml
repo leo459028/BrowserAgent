@@ -59,6 +59,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://agent:agent@postgres:5432/agent
       REDIS_URL: redis://redis:6379/0
+      TEST_REDIS_URL: redis://redis:6379/0
       RELIABILITY_STORE: redis
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       ARTIFACT_BACKEND: local

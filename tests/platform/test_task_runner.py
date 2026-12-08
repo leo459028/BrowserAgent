@@ -108,3 +108,70 @@ def test_task_detail_and_replay_show_the_latest_attempt(db, seed_task):
         task = s.get(models.Task, task_id)
         body = serialize_task(task)
     assert [(st["step_no"], st["output_data"]["attempt"]) for st in body["steps"]] == [(1, 2), (2, 2)]
+
+
+def test_abort_sent_before_start_ends_aborted_with_no_step_run(db, seed_task, site, monkeypatch):  # Review Focus 2
+    from browser_agent.execution.control import MemoryControlChannel
+    from browser_guard import ControlCommand
+
+    plan = [goto(site), {"action": "screenshot"}]
+    task_id = seed_task(db, plan=plan)
+    use_plan(monkeypatch, plan)
+    channel = MemoryControlChannel()
+    channel.send(str(task_id), ControlCommand("abort", {"reason": "early"}))
+    run(db, task_id, site, control=channel)
+    task, steps = load(db, task_id)
+    assert task.status == "aborted" and task.metadata_["abort_reason"] == "early"
+    assert all(s.status == "created" for s in steps)
+
+
+def test_channel_is_cleared_when_the_session_ends(db, seed_task, site, monkeypatch):  # Review Focus 2
+    import asyncio
+
+    from browser_agent.execution.control import MemoryControlChannel
+    from browser_agent.execution.event_sink import SqlAlchemyEventSink
+    from browser_guard import ControlCommand
+
+    plan = [goto(site), {"action": "screenshot"}]
+    task_id = seed_task(db, plan=plan)
+    use_plan(monkeypatch, plan)
+    channel = MemoryControlChannel()
+    original = SqlAlchemyEventSink.note_step
+
+    def late_pause(self, step_no, extra):
+        original(self, step_no, extra)
+        if step_no == len(plan):
+            channel.send(str(task_id), ControlCommand("pause", {"reason": "too late"}))
+
+    monkeypatch.setattr(SqlAlchemyEventSink, "note_step", late_pause)
+    run(db, task_id, site, control=channel)
+    assert load(db, task_id)[0].status == "completed"
+    assert asyncio.run(channel.receive(str(task_id), 0)) == []
+
+
+def test_operator_pause_click_resume_is_recorded(db, seed_task, site, monkeypatch):
+    import threading
+
+    from browser_agent.execution.control import MemoryControlChannel
+    from browser_agent.execution.live import MemoryLiveHub
+    from browser_guard import ControlCommand
+
+    plan = [goto(site), {"action": "wait", "ms": 2000}, {"action": "extract_text", "target": "h1"}]
+    task_id = seed_task(db, plan=plan)
+    use_plan(monkeypatch, plan)
+    channel, hub = MemoryControlChannel(), MemoryLiveHub()
+    op = "op@example.com"
+    timers = [
+        threading.Timer(0.2, lambda: channel.send(str(task_id), ControlCommand("pause", {"reason": "check"}, operator=op))),
+        threading.Timer(0.4, lambda: channel.send(str(task_id), ControlCommand(
+            "human_action", {"action": "click", "x": 10.0, "y": 10.0}, operator=op))),
+        threading.Timer(1.0, lambda: channel.send(str(task_id), ControlCommand("resume", {}, operator=op))),
+    ]
+    for t in timers:
+        t.start()
+    run(db, task_id, site, control=channel, frame_sink=hub)
+    task, _ = load(db, task_id)
+    assert task.status == "completed" and task.human_intervened
+    assert task.metadata_["remote_takeover"]["interventions"][0]["operator"] == op
+    assert "guard.human.action" in audit_actions(db, task_id)
+    assert hub.latest_frame(str(task_id))["type"] == "frame"

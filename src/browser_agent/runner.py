@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
@@ -28,6 +29,8 @@ from .services.tasks import add_step, mark_task_failed, set_task_status, set_tas
 from .skillhub import SkillHub
 
 _ENGINES = ("chromium", "firefox", "webkit")
+
+logger = logging.getLogger(__name__)
 
 
 class TaskRunner:
@@ -179,6 +182,11 @@ class TaskRunner:
             ))
         finally:
             sink.close()
+            if self.control is not None and hasattr(self.control, "clear"):
+                try:
+                    self.control.clear(str(task.id))
+                except Exception as exc:  # a stale command expires on its own (one hour)
+                    logger.warning("task %s: control channel not cleared: %s", task.id, exc)
         self.session.expire_all()
         return self._finish(task, outcome, sink, config, started)
 

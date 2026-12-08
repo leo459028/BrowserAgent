@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from browser_agent.config import get_settings
 from browser_agent.db import get_session_factory
 from browser_agent import models
+from browser_agent.execution.control import get_control_channel
+from browser_agent.execution.live import get_live_hub
 from browser_agent.runner import TaskRunner
 from browser_agent.services.tasks import mark_task_failed
 
@@ -33,6 +35,8 @@ def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True, att
             session_factory=get_session_factory(),
             settings=settings,
             attempt=attempt,
+            control=get_control_channel(settings) if settings.remote_takeover_enabled else None,
+            frame_sink=get_live_hub(settings) if settings.live_broadcast_enabled else None,
         )
         runner.run(task)
         session.commit()
