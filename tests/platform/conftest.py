@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY, UUID as PG_UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -28,7 +28,13 @@ def _uuid_as_text_on_sqlite(type_, compiler, **kw):
     return "CHAR(32)"
 
 
-_TABLES = ["tenants", "users", "scheduled_tasks", "tasks", "task_steps", "task_artifacts", "evaluations", "audit_logs"]
+@compiles(PG_ARRAY, "sqlite")
+def _array_as_json_on_sqlite(type_, compiler, **kw):
+    # skills.policy_tags; the platform tests only query the table (SkillHub resolution).
+    return "JSON"
+
+
+_TABLES = ["tenants", "users", "skills", "scheduled_tasks", "tasks", "task_steps", "task_artifacts", "evaluations", "audit_logs"]
 
 
 @pytest.fixture

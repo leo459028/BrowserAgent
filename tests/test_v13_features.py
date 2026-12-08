@@ -14,7 +14,6 @@ from browser_agent.crypto.kms import (
     encrypt_session_vault_payload,
     decrypt_session_vault_payload,
 )
-from browser_agent.services.self_healing import HeuristicSelfHealingEngine
 from browser_agent.services.live_telemetry import LiveTelemetryBroadcaster, ExecutionAbortedException
 from browser_agent.auth import (
     generate_oidc_pkce,
@@ -127,85 +126,7 @@ def test_kms_providers_status_and_mock_capabilities():
     assert vault.status()["provider"] == "vault"
 
 
-# --- 2. Heuristic Self-Healing 測試 ---
-
-def test_heuristic_self_healing_fallback_cascade():
-    engine = HeuristicSelfHealingEngine(confidence_threshold=0.6)
-
-    class MockPageFallback:
-        def locator(self, sel):
-            class Loc:
-                def __init__(self, s):
-                    self.s = s
-                @property
-                def first(self):
-                    return self
-                def count(self):
-                    return 1 if self.s == "#fallback-btn" else 0
-                def is_visible(self, timeout=None):
-                    return self.s == "#fallback-btn"
-            return Loc(sel)
-
-    page = MockPageFallback()
-    loc, heal_info = engine.resolve_target(
-        page=page,
-        target="#missing-primary-btn",
-        action="click",
-        fallback_selectors=["#secondary-missing", "#fallback-btn"],
-    )
-    assert heal_info is not None
-    assert heal_info["self_healed"] is True
-    assert heal_info["strategy"] == "fallback_cascade"
-    assert heal_info["repaired_target"] == "#fallback-btn"
-
-
-def test_heuristic_self_healing_dom_feature_matching():
-    engine = HeuristicSelfHealingEngine(confidence_threshold=0.5)
-
-    class MockPageDOM:
-        def locator(self, sel):
-            class Loc:
-                def __init__(self, s):
-                    self.s = s
-                @property
-                def first(self):
-                    return self
-                def count(self):
-                    return 1 if "login" in self.s or "Submit" in self.s or "auth" in self.s else 0
-                def is_visible(self, timeout=None):
-                    return False  # 主選擇器一律不可見
-            return Loc(sel)
-
-        def evaluate(self, script):
-            # 模擬 DOM 中的按鈕候選清單
-            return [
-                {
-                    "index": 0,
-                    "tag": "button",
-                    "type": "submit",
-                    "text": "Sign In to Account",
-                    "id": "btn-login-submit",
-                    "name": "login_submit",
-                    "aria_label": "Submit Login",
-                    "role": "button",
-                    "class_name": "btn btn-primary",
-                    "placeholder": "",
-                    "is_visible": True,
-                }
-            ]
-
-    page = MockPageDOM()
-    loc, heal_info = engine.resolve_target(
-        page=page,
-        target="#old-login-button",
-        action="click",
-        instruction="Click the login button to continue",
-    )
-    assert heal_info is not None
-    assert heal_info["self_healed"] is True
-    assert heal_info["strategy"] == "heuristic_feature_match"
-    assert "#btn-login-submit" in heal_info["repaired_target"] or "login" in heal_info["repaired_target"]
-    assert heal_info["confidence"] >= 0.5
+# --- 2. Heuristic Self-Healing: covered by tests/core/test_healing.py (browser_guard.healing) ---
 
 
 # --- 3. Multi-Priority Queues 測試 ---

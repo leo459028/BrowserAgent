@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     # V1.3 即時廣播與自癒引擎
     live_broadcast_enabled: bool = True
     self_healing_enabled: bool = True
-    self_healing_threshold: float = 0.75
+    self_healing_threshold: float = 0.65
 
     # V1.4 雙向即時遠端接管 (HITL)
     remote_takeover_enabled: bool = True

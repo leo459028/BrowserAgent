@@ -58,7 +58,7 @@ from .kafka import get_bus
 from .logging import configure_logging
 from .audit import write_audit
 from .reliability import get_reliability_store
-from .services.tasks import set_task_status
+from .services.tasks import latest_attempt_steps, set_task_status
 from .services.artifacts import build_artifact_store_from_settings
 from .metrics import HTTP_DURATION, HTTP_REQUESTS, PRODUCTION_READINESS
 from .request_context import (
@@ -668,6 +668,7 @@ def get_task_replay(
         timeline.append({
             "kind": "step",
             "created_at": step.created_at.isoformat(),
+            "attempt": (step.output_data or {}).get("attempt", 1),
             "step_no": step.step_no,
             "action_type": step.action_type,
             "target": step.target,
@@ -693,7 +694,7 @@ def get_task_replay(
             "checks": evaluation.checks,
         })
     steps_visual = []
-    for step in sorted(getattr(task, "steps", []), key=lambda item: item.step_no):
+    for step in latest_attempt_steps(getattr(task, "steps", [])):
         out = step.output_data or {}
         art_id = out.get("screenshot_artifact_id")
         steps_visual.append({
@@ -795,7 +796,7 @@ def serialize_task(task) -> dict:
                 "output_data": s.output_data,
                 "error_message": s.error_message,
             }
-            for s in sorted(task.steps, key=lambda x: x.step_no)
+            for s in latest_attempt_steps(task.steps)
         ],
         "artifacts": artifacts,
     }

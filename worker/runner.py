@@ -15,7 +15,7 @@ def coerce_task_id(task_id: str | uuid.UUID) -> uuid.UUID:
         return task_id
     return uuid.UUID(task_id)
 
-def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True):
+def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True, attempt: int = 1):
     session: Session = get_session_factory()()
     task_uuid = coerce_task_id(task_id)
     started = time.monotonic()
@@ -30,6 +30,9 @@ def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True):
             timeout_seconds=settings.task_timeout_seconds,
             worker_actor=f"service:{settings.worker_service_id}",
             record_video=settings.worker_record_video_default,
+            session_factory=get_session_factory(),
+            settings=settings,
+            attempt=attempt,
         )
         runner.run(task)
         session.commit()

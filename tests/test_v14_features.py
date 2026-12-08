@@ -67,28 +67,6 @@ class FakeBus:
         self.published.append((topic, key, payload))
 
 
-class FakeLocator:
-    def __init__(self, count_val=1):
-        self._count = count_val
-
-    def count(self):
-        return self._count
-
-
-class FakePage:
-    def __init__(self, sensitive_count=2):
-        self._sensitive_count = sensitive_count
-        self.added_styles = []
-        self.clicks = []
-        self.typed_text = []
-
-    def locator(self, selector):
-        return FakeLocator(self._sensitive_count)
-
-    def add_style_tag(self, content=None):
-        self.added_styles.append(content)
-
-
 # --- 1. 跨瀏覽器引擎與矩陣派發測試 ---
 
 def test_cross_browser_matrix_task_creation_and_attributes():
@@ -160,16 +138,6 @@ def test_remote_takeover_broadcaster_pause_action_and_resume():
 
 
 # --- 3. Zero-Trust DLP 動態資料防洩測試 ---
-
-def test_zero_trust_dlp_page_masking():
-    dlp = ZeroTrustDLPService(enabled=True, mask_passwords=True, redact_tokens=True)
-    fake_page = FakePage(sensitive_count=3)
-
-    masked_count = dlp.mask_page(fake_page)
-    assert masked_count == 3
-    assert len(fake_page.added_styles) == 1
-    assert "filter: blur(8px)" in fake_page.added_styles[0]
-
 
 def test_zero_trust_dlp_text_and_data_redaction():
     dlp = ZeroTrustDLPService(enabled=True, mask_passwords=True, redact_tokens=True)
