@@ -222,11 +222,13 @@ def test_action_approval_panel_fills_and_approves():
         assert page.locator("#btn-approve-action").is_enabled()
         page.fill("#action-approval-note", "ok to buy")
         page.click("#btn-approve-action")
-        page.wait_for_function("document.getElementById('btn-approve-action').disabled")
+        # The buttons are disabled as soon as the click lands; wait for the refresh after the POST instead.
+        page.wait_for_function(
+            "document.getElementById('action-approval-panel').innerText.includes('No action is waiting for approval.')")
         url, body = state["posts"][0]
         assert url.endswith("/v1/tasks/t1/action-approval/req-1")
         assert body == {"approved": True, "reason": "ok to buy"}
-        assert "No action is waiting for approval." in page.locator("#action-approval-panel").inner_text()
+        assert page.locator("#btn-approve-action").is_disabled()
         browser.close()
 
 
