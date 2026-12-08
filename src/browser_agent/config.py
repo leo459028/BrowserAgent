@@ -80,6 +80,10 @@ class Settings(BaseSettings):
     task_lock_ttl_seconds: int = 300
     worker_max_poll_interval_seconds: int = 1800
     max_task_retries: int = 2
+    # v1.5.1 stuck-task reaper (services/recovery.py)
+    stuck_task_grace_seconds: int = 60
+    stuck_queued_seconds: int = 900
+    stuck_task_sweep_interval_seconds: int = 30
     task_timeout_seconds: int = 120
     browser_headless: bool = True
     worker_service_id: str = "worker-local"

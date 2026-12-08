@@ -328,6 +328,7 @@
             <button id="idempotency-smoke" class="secondary">Idempotency smoke</button>
             <button id="refresh-dlq" class="secondary">Refresh DLQ</button>
             <button id="bulk-replay-dlq" class="secondary">Bulk DLQ replay</button>
+            <button id="recover-stuck-tasks" class="secondary">Recover Stuck Tasks</button>
           </div>
           <div class="kv" style="margin-top:12px">
             <div class="label">Store</div><div id="reliability-store" class="value">-</div>
@@ -1184,6 +1185,16 @@
       }
     }
 
+    async function recoverStuckTasks() {
+      try {
+        const result = await getJson("/v1/ops/tasks/recover-stuck", {method: "POST"}, "operator");
+        $("idempotency-result").textContent = `Recovered: ${result.requeued.length} requeued, ${result.dead_lettered.length} dead-lettered, ${result.republished.length} republished`;
+        await refreshDlq();
+      } catch (error) {
+        $("idempotency-result").textContent = error.message;
+      }
+    }
+
     function renderAudit(entries) {
       if (!entries.length) {
         $("audit").innerHTML = '<span class="muted">No audit events yet.</span>';
@@ -1801,6 +1812,7 @@
     $("idempotency-smoke").addEventListener("click", runIdempotencySmoke);
     $("refresh-dlq").addEventListener("click", refreshDlq);
     $("bulk-replay-dlq").addEventListener("click", bulkReplayDlq);
+    $("recover-stuck-tasks").addEventListener("click", recoverStuckTasks);
     $("create-task").addEventListener("click", createTask);
     $("register-skills").addEventListener("click", registerBuiltInSkills);
     $("approve").addEventListener("click", approveSelected);

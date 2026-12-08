@@ -604,6 +604,26 @@ def bulk_replay_dlq_tasks(
     return {"replayed": replayed, "skipped": skipped}
 
 
+@router.post("/v1/ops/tasks/recover-stuck")
+def recover_stuck_tasks_route(
+    actor: ActorContext = Depends(require_roles("operator", "admin")),
+    session: Session = Depends(get_session),
+):
+    """Run one stuck-task reaper sweep now, limited to the caller's tenant (v1.5.1)."""
+    from .orchestrator import publish_queued_task
+    from .services.recovery import recover_stuck_tasks
+
+    settings = get_settings()
+    bus = get_bus(settings.kafka_bootstrap_servers)
+    return recover_stuck_tasks(
+        session,
+        lambda task: publish_queued_task(bus, task, settings, actor=actor.email, note="manual stuck-task recovery"),
+        settings,
+        tenant_id=actor.tenant_id,
+        actor=actor.email,
+    )
+
+
 @router.post("/v1/dlq/tasks/{task_id}/quarantine")
 def quarantine_dlq_task(
     task_id: str,

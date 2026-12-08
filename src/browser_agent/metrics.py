@@ -4,7 +4,12 @@ TASK_CREATED = Counter("browser_agent_tasks_created_total", "Tasks created")
 TASK_EXECUTED = Counter("browser_agent_tasks_executed_total", "Tasks executed")
 TASK_FAILED = Counter("browser_agent_tasks_failed_total", "Tasks failed")
 TASK_DLQ = Counter("browser_agent_tasks_dlq_total", "Tasks moved to DLQ")
-TASK_DURATION = Histogram("browser_agent_task_duration_seconds", "Task duration")
+TASKS_RECOVERED = Counter(
+    "browser_agent_tasks_recovered_total",
+    "Tasks handled by the stuck-task reaper",
+    ["outcome"],
+)
+TASK_DURATION =Histogram("browser_agent_task_duration_seconds", "Task duration")
 HTTP_REQUESTS = Counter(
     "browser_agent_http_requests_total",
     "HTTP requests",

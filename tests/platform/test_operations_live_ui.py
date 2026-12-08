@@ -22,6 +22,12 @@ FRAME = {"type": "frame", "task_id": "t1", "step_no": 3, "action": "human_takeov
          "url": "https://example.com/", "data": "data:image/jpeg;base64,AAAA"}
 
 
+def test_dlq_panel_has_the_recover_stuck_tasks_button():
+    html = TestClient(create_app()).get("/operations").text
+    assert 'id="recover-stuck-tasks"' in html and ">Recover Stuck Tasks</button>" in html
+    assert '"/v1/ops/tasks/recover-stuck"' in html
+
+
 def test_live_frames_drive_the_takeover_buttons():
     html = TestClient(create_app()).get("/operations").text
     with sync_playwright() as p:
