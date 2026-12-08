@@ -102,6 +102,16 @@ $env:TEST_REDIS_URL = "redis://localhost:16379/0"; pytest tests/platform/test_co
 docker compose exec -T api pytest tests/platform -q
 ```
 
+### Vault Transit integration test
+
+`tests/platform/test_kms_vault_integration.py` (4 tests) runs the Vault KMS provider and the session vault against a real Vault dev server. It is skipped unless `TEST_VAULT_ADDR` and `TEST_VAULT_TOKEN` are set; the module fixture enables the `transit` engine and creates the key `browser-agent-it-key`.
+
+```powershell
+docker compose -f docker-compose.vault.yml up -d
+$env:TEST_VAULT_ADDR = "http://localhost:18200"; $env:TEST_VAULT_TOKEN = "dev-root-token"; pytest tests/platform/test_kms_vault_integration.py -q
+docker compose -f docker-compose.vault.yml down
+```
+
 | Module | Coverage |
 | :--- | :--- |
 | `tests/platform/test_plan_steps.py` | Plan action → core `ActionRequest` kind mapping, unknown actions, `validate_caller_plan` reports every error, `StepTracker`. |
