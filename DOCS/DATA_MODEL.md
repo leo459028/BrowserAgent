@@ -124,7 +124,7 @@ Stored in `tasks.metadata_`:
 | Key | Written by | Meaning |
 | :--- | :--- | :--- |
 | `reliability.run_id` | runner, when it moves the task to `executing` | Fencing token of the current run (random hex). Every later write of that run (step rows, audit sink, final status) first checks the task still carries it; a mismatch drops the write and audits `task.stale_run_discarded`. The reaper removes it when it recovers the task. |
-| `reliability.recovered_count` | reaper | How many times the task was recovered after its worker died. At `MAX_TASK_RETRIES` the next recovery sends it to the DLQ instead. |
+| `reliability.recovered_count` | reaper | How many times the task was recovered after its worker died. At `MAX_TASK_RETRIES` the next recovery sends it to the DLQ instead. A DLQ replay removes it (and `recovery_pending`), so the replayed task starts with a fresh recovery budget. |
 | `reliability.last_recovered_at` | reaper | ISO 8601 time of the last recovery. |
 | `reliability.recovery_pending` | reaper (set), worker (cleared) | `true` between a recovery and the worker that picks the task up; that worker clears it and numbers its attempts from `reliability.attempt + 1`. A DLQ replay does not set it (attempts restart at 1). |
 | `reliability.publish_failed` | reaper | `true` when the reaper could not publish the queue message; the next sweep republishes the task and clears it. |

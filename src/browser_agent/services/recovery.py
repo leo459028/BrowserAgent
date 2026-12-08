@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from .. import models
 from ..audit import write_audit
 from ..db import get_session_factory
+from ..execution.approval import get_approval_broker
 from ..kafka import get_bus
 from ..metrics import TASK_DLQ, TASKS_RECOVERED
 from ..reliability import get_reliability_store
@@ -105,6 +106,23 @@ def _publish_or_flag(session: Session, task: models.Task, publish) -> bool:
         return False
 
 
+def _close_lost_approval(settings, task_id) -> None:
+    """Refuse decisions for the lost run's pending approval and clear it; best-effort, never raises.
+
+    The new run asks again with a new request_id; until then GET shows nothing pending.
+    """
+    try:
+        broker = get_approval_broker(settings)
+        record = broker.get_pending(str(task_id))
+        request_id = (record or {}).get("request_id")
+        if request_id:
+            broker.mark_expired(str(task_id), request_id)
+            broker.clear_pending(str(task_id), request_id)
+    except Exception as exc:
+        logger.warning("reaper could not close the lost run's approval",
+                       extra={"task_id": str(task_id), "error": type(exc).__name__})
+
+
 def _lock_task_row(session: Session, task_id) -> models.Task | None:
     """Re-read the task FOR UPDATE, holding its row lock until this transaction ends.
 
@@ -131,6 +149,7 @@ def _recover_executing(session, task, publish, settings, store, now, actor, resu
             session.rollback()
             return
         task = locked
+        _close_lost_approval(settings, task.id)
         reliability = _reliability(task)
         recovered = int(reliability.get("recovered_count") or 0)
         lost_run_id = reliability.pop("run_id", None)

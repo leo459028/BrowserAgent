@@ -187,9 +187,9 @@ Every task the policy accepts enters `pending_approval` (whatever its risk level
 | :--- | :--- | :--- | :--- |
 | `require_approval` | boolean | any action | The step needs an operator's approval before it runs (policy rule `plan_step`); see **Action-level approval** below. A policy deny still wins. |
 | `secret` | boolean | `fill`, `select` only | The step's `value` is replaced by `[SECRET]` in every session event, `guard.*` audit row and the approval panel (which shows only its length). |
-| `timeout_ms` | positive integer | `wait_for` only | Upper bound for the wait, capped by the action timeout (`TASK_TIMEOUT_SECONDS`). |
+| `timeout_ms` | positive integer, at most `TASK_TIMEOUT_SECONDS` × 1000 | `wait_for` only | Upper bound for the wait. A larger value is refused with `422` at submission (`POST /v1/tasks`, the matrix route, scheduled-task templates); the core also caps the wait at the action timeout. |
 
-Validation messages for these keys: `select requires target`, `select requires value`, `wait_for requires target`, `timeout_ms is only allowed on wait_for`, `timeout_ms must be a positive integer`, `require_approval must be a boolean`, `secret must be a boolean`, `secret is only allowed on fill and select`.
+Validation messages for these keys: `select requires target`, `select requires value`, `wait_for requires target`, `timeout_ms is only allowed on wait_for`, `timeout_ms must be a positive integer`, `timeout_ms must be at most <TASK_TIMEOUT_SECONDS × 1000>` (for example `timeout_ms must be at most 120000`), `require_approval must be a boolean`, `secret must be a boolean`, `secret is only allowed on fill and select`.
 
 ```json
 {
@@ -345,7 +345,7 @@ Requires `approver` or `admin` role (an `operator` may read but not decide). Req
 {"approved": true, "reason": "Amount checked against invoice INV-1042"}
 ```
 
-Response: `{"resolved": true, "task_id", "request_id", "approved": bool}`. The decision binds to the `request_id` the approver saw: a different or stale `request_id`, a second decision (first wins), or a decision after the wait timed out returns `409 no pending approval for this request`. Each accepted decision writes `task.action_approved` or `task.action_denied` (payload `request_id`, `reason`). An approved action runs; a denied one ends the task `failed` with `metadata.error.type` `ApprovalDenied`, a timed-out one with `ApprovalTimeout` (no retry, no DLQ). `404` outside the tenant; `503` when Redis is unreachable.
+Response: `{"resolved": true, "task_id", "request_id", "approved": bool}`. The decision binds to the `request_id` the approver saw: a different or stale `request_id`, a second decision (first wins), a decision after the wait timed out, or one for a run the stuck-task reaper recovered (the recovery closes and clears that run's pending record) returns `409 no pending approval for this request`. Each accepted decision writes `task.action_approved` or `task.action_denied` (payload `request_id`, `reason`). An approved action runs; a denied one ends the task `failed` with `metadata.error.type` `ApprovalDenied`, a timed-out one with `ApprovalTimeout` (no retry, no DLQ). `404` outside the tenant; `503` when Redis is unreachable.
 
 **Control route errors (abort, pause, interact, resume)**: `404 task not found` for a task outside the actor's tenant; `503 control channel unavailable` when the Redis control channel cannot be reached (`RELIABILITY_STORE=redis`).
 

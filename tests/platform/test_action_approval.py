@@ -234,9 +234,37 @@ def test_decision_for_old_request_id_is_rejected():  # Review Focus 2
     broker = MemoryApprovalBroker()
     broker.put_pending("t1", {"request_id": "current"}, 60)
     assert broker.decide("t1", "stale-id", {"approved": True, "approver": "a", "reason": ""}) is False
-    broker.clear_pending("t1")
+    broker.clear_pending("t1", "current")
     assert broker.decide("t1", "stale-id", {"approved": True, "approver": "a", "reason": ""}) is False
     assert broker.decide("t1", "current", {"approved": True, "approver": "a", "reason": ""}) is False
+
+
+def test_clear_pending_only_removes_its_own_request():  # final review 1(b)
+    broker = MemoryApprovalBroker()
+    broker.put_pending("t1", {"request_id": "new"}, 60)
+    broker.clear_pending("t1", "old")
+    assert broker.get_pending("t1") == {"request_id": "new"}
+    broker.clear_pending("t1", "new")
+    assert broker.get_pending("t1") is None
+
+
+class ReplacedWhileWaitingBroker(MemoryApprovalBroker):
+    """A new run (after the reaper requeued the task) writes its record while the old gate still waits."""
+
+    async def wait_decision(self, task_id, request_id, timeout):
+        if timeout:
+            self.put_pending(task_id, {"request_id": "new-run"}, 60)
+        return None
+
+
+def test_old_gate_timeout_keeps_the_new_runs_record():  # final review 1(b)
+    broker = ReplacedWhileWaitingBroker()
+    gate = BrokerApprovalGate(broker, task_id="t1", redactor=Redactor(), tracker=StepTracker(), live_hub=None,
+                              timeout_seconds=1)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(gate.request(ActionRequest(kind="click", target="#go"),
+                                 Decision("require_approval", reason="r"), None))
+    assert broker.get_pending("t1") == {"request_id": "new-run"}
 
 
 def test_pending_record_is_cleared_after_the_decision_and_after_timeout(db, seed_task, site, broker):
@@ -288,9 +316,9 @@ def test_broker_failure_during_wait_fails_the_task_within_timeout(db, seed_task,
 
 
 class BlockingClearBroker(MemoryApprovalBroker):
-    def clear_pending(self, task_id):
+    def clear_pending(self, task_id, request_id):
         time.sleep(10)  # a stalled Redis
-        super().clear_pending(task_id)
+        super().clear_pending(task_id, request_id)
 
 
 def test_blocking_clear_pending_does_not_hold_the_task(db, seed_task, site, monkeypatch):  # Review Focus 5

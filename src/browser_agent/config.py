@@ -1,5 +1,5 @@
 from functools import lru_cache
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -54,13 +54,13 @@ class Settings(BaseSettings):
     # V1.3 即時廣播與自癒引擎
     live_broadcast_enabled: bool = True
     # v1.5.1 live-stream WebSocket tickets (execution/tickets.py)
-    live_stream_ticket_ttl_seconds: int = 30
+    live_stream_ticket_ttl_seconds: int = Field(default=30, gt=0)
     live_stream_allowed_origins: str = ""  # comma list; empty = the request's own Host
     self_healing_enabled: bool = True
     self_healing_threshold: float = 0.65
     # v1.5.1 action-level approval (execution/approval.py): what a healed target needs
     self_healing_on_heal: str = "allow"  # "allow" | "require_approval" | "deny"
-    action_approval_timeout_seconds: int = 300
+    action_approval_timeout_seconds: int = Field(default=300, gt=0)
 
     # V1.4 雙向即時遠端接管 (HITL)
     remote_takeover_enabled: bool = True

@@ -438,7 +438,8 @@ def _validate_template_plan(task_template: dict | None) -> None:
     metadata = (task_template or {}).get("metadata") or {}
     if isinstance(metadata, dict) and "plan" in metadata:
         try:
-            validate_caller_plan(metadata["plan"])
+            validate_caller_plan(metadata["plan"],
+                                 max_timeout_ms=int(get_settings().task_timeout_seconds) * 1000)
         except PlanValidationError as exc:
             raise _invalid_plan(exc)
 
@@ -953,6 +954,9 @@ def apply_dlq_replay(session: Session, task, actor: ActorContext, note: str) -> 
     replay["last_replayed_by"] = actor.email
     replay["note"] = note
     dlq["status"] = "replayed"
+    # A replay starts a fresh recovery budget: a stale count would DLQ the task on its next worker loss.
+    reliability.pop("recovered_count", None)
+    reliability.pop("recovery_pending", None)
     reliability["dlq"] = dlq
     reliability["replay"] = replay
     task.metadata_ = {**metadata, "reliability": reliability}

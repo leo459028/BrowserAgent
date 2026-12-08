@@ -35,7 +35,10 @@ class Orchestrator:
         metadata.pop("planner", None)
         if "plan" in metadata:
             # A caller-supplied plan is validated before anything is written (PlanValidationError).
-            metadata["plan"] = validate_caller_plan(metadata["plan"])
+            from .config import get_settings
+
+            metadata["plan"] = validate_caller_plan(
+                metadata["plan"], max_timeout_ms=int(get_settings().task_timeout_seconds) * 1000)
             metadata["planner"] = dict(CALLER_PLANNER_METADATA)
         if idempotency_key or request_hash:
             reliability = dict(metadata.get("reliability") or {})

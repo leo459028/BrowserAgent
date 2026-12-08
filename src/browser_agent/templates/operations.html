@@ -2079,7 +2079,11 @@
         if (currentTaskId && currentTaskId !== taskId) return;  // another task was selected meanwhile
         renderActionApproval(taskId, data);
       } catch (e) {
-        if (!currentTaskId || currentTaskId === taskId) renderActionApproval(taskId, {pending: false});
+        if (currentTaskId && currentTaskId !== taskId) return;
+        // Never show the idle text for a failed lookup: an approval may be waiting.
+        renderActionApproval(taskId, {pending: false});
+        $("action-approval-state").textContent = "";
+        $("action-approval-message").textContent = `Approval state unavailable: ${e.message}`;
       }
     }
 

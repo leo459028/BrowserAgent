@@ -140,9 +140,12 @@ class MemoryApprovalBroker:
         with self._lock:
             return self._live_pending(str(task_id))
 
-    def clear_pending(self, task_id: str) -> None:
+    def clear_pending(self, task_id: str, request_id: str) -> None:
+        """Delete the pending record only while it is still ``request_id``'s (a newer run's stays)."""
         with self._lock:
-            self._pending.pop(str(task_id), None)
+            entry = self._pending.get(str(task_id))
+            if entry is not None and json.loads(entry[1]).get("request_id") == request_id:
+                del self._pending[str(task_id)]
 
     def decide(self, task_id: str, request_id: str, outcome: dict) -> bool:
         """First wins: True once for the pending request_id; False for any other id, a second decision,
@@ -196,6 +199,16 @@ return 1
 """
 
 
+# KEYS: pending. ARGV: request_id. Compare-and-delete: a newer run's record is left in place.
+_CLEAR_SCRIPT = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, rec = pcall(cjson.decode, raw)
+if not ok or type(rec) ~= 'table' or rec['request_id'] ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+"""
+
+
 class RedisApprovalBroker:
     """Pending record ``ba:approval:pending:{task_id}`` (JSON, EX ttl); decisions in the list
     ``ba:approval:decision:{task_id}:{request_id}`` (EX 600), guarded by the first-wins marker
@@ -208,6 +221,7 @@ class RedisApprovalBroker:
         self.client = Redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2,
                                      socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS)
         self._decide = self.client.register_script(_DECIDE_SCRIPT)
+        self._clear = self.client.register_script(_CLEAR_SCRIPT)
 
     @staticmethod
     def pending_key(task_id: str) -> str:
@@ -244,9 +258,10 @@ class RedisApprovalBroker:
             return None
         return data if isinstance(data, dict) else None
 
-    def clear_pending(self, task_id: str) -> None:
+    def clear_pending(self, task_id: str, request_id: str) -> None:
+        """Delete the pending record only while it is still ``request_id``'s (a newer run's stays)."""
         try:
-            self.client.delete(self.pending_key(task_id))
+            self._clear(keys=[self.pending_key(task_id)], args=[str(request_id)])
         except Exception as exc:
             raise self._unavailable(exc) from exc
 
@@ -374,7 +389,7 @@ class BrokerApprovalGate:
     def _close(self, request_id: str, mark: bool) -> None:
         if mark:
             self.broker.mark_expired(self.task_id, request_id)
-        self.broker.clear_pending(self.task_id)
+        self.broker.clear_pending(self.task_id, request_id)
 
     async def request(self, request: ActionRequest, decision: Decision, state: SessionState) -> ApprovalOutcome:
         bound = self.tracker.step_for(request.id)

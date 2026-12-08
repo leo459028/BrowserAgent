@@ -172,7 +172,7 @@ PENDING = {"pending": True, "request_id": "req-1", "step_no": 4, "kind": "click"
            "expires_at": 4070908800.0}  # Unix seconds, as the API sends them (2099-01-01)
 
 
-def open_approval_page(p, post_status=200):
+def open_approval_page(p, post_status=200, get_status=200):
     html = TestClient(create_app()).get("/operations").text
     browser = p.chromium.launch()
     page = browser.new_page()
@@ -191,6 +191,9 @@ def open_approval_page(p, post_status=200):
                                  body=json.dumps({"ticket": "tk", "expires_in": 30}))
         if url.endswith("/v1/tasks/t1/action-approval") and route.request.method == "GET":
             state["gets"] += 1
+            if get_status != 200:
+                return route.fulfill(status=get_status, content_type="application/json",
+                                     body=json.dumps({"detail": "approval broker unavailable"}))
             return route.fulfill(status=200, content_type="application/json", body=json.dumps(state["pending"]))
         if "/v1/tasks/t1/action-approval/" in url and route.request.method == "POST":
             state["posts"].append((url, json.loads(route.request.post_data or "{}")))
@@ -249,4 +252,18 @@ def test_live_approval_state_event_refreshes_the_panel():
         page.evaluate("p => window.__emit(p)", {"type": "approval_state", "pending": True,
                                                  "request_id": "req-1", "task_id": "t1"})
         page.wait_for_function("document.getElementById('action-approval-panel').dataset.requestId === 'req-1'")
+        browser.close()
+
+
+def test_failed_approval_lookup_is_named_not_shown_as_idle():
+    with sync_playwright() as p:
+        browser, page, state = open_approval_page(p, get_status=503)
+        page.evaluate("currentTaskId = 't1'")
+        page.evaluate("renderActionApproval('t1', %s)" % json.dumps(PENDING))  # a stale pending view
+        page.evaluate("refreshActionApproval('t1')")
+        message = page.locator("#action-approval-message").inner_text()
+        assert message.startswith("Approval state unavailable: 503"), message
+        assert "No action is waiting for approval." not in page.locator("#action-approval-panel").inner_text()
+        assert page.locator("#btn-approve-action").is_disabled()
+        assert page.locator("#btn-deny-action").is_disabled()
         browser.close()

@@ -89,3 +89,16 @@ def test_task_without_sessions_runs_with_a_wrong_length_local_key(db, seed_task,
     run(db, task_id, site, settings=default_settings(kms_master_key="too-short"))
     task, _ = load(db, task_id)
     assert task.status == "completed"
+
+
+def test_ticket_ttl_and_approval_timeout_must_be_positive():
+    import pytest
+    from pydantic import ValidationError
+
+    from browser_agent.config import Settings
+
+    for name in ("live_stream_ticket_ttl_seconds", "action_approval_timeout_seconds"):
+        for bad in (0, -5):
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None, **{name: bad})
+        assert getattr(Settings(_env_file=None, **{name: 1}), name) == 1

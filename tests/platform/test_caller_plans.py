@@ -179,6 +179,19 @@ def test_invalid_new_step_keys_are_422(client, fake_session, step, message):
     assert first["step_no"] == 2 and first["message"] == message and fake_session.added == []
 
 
+def test_timeout_ms_above_the_task_timeout_is_422(client, fake_session):  # spec 5.4
+    limit = get_settings().task_timeout_seconds * 1000
+    over = [{"action": "goto", "url": "https://example.com/a"},
+            {"action": "wait_for", "target": "#a", "timeout_ms": limit + 1}]
+    r = client.post("/v1/tasks", json=body(plan=over), headers=creator())
+    assert r.status_code == 422
+    first = r.json()["detail"]["errors"][0]
+    assert first["step_no"] == 2 and first["message"] == f"timeout_ms must be at most {limit}"
+    assert fake_session.added == []
+    at = [over[0], {"action": "wait_for", "target": "#a", "timeout_ms": limit}]
+    assert client.post("/v1/tasks", json=body(plan=at), headers=creator()).status_code == 200
+
+
 def test_plan_with_all_new_keys_is_accepted(client, fake_session):
     plan = [{"action": "goto", "url": "https://example.com/a"},
             {"action": "select", "target": "#c", "value": "green", "secret": True, "require_approval": True},

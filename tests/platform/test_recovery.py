@@ -324,3 +324,56 @@ def test_maybe_sweep_never_raises(monkeypatch, settings):
 
     monkeypatch.setattr(recovery, "get_reliability_store", boom)
     assert isinstance(recovery.maybe_sweep(settings, last_sweep=time.monotonic() - 1000), float)
+
+
+# --------------------------------------------------------------------------- final review fixes
+
+
+@pytest.fixture
+def approvals(monkeypatch):
+    from browser_agent.execution.approval import MemoryApprovalBroker
+
+    broker = MemoryApprovalBroker()
+    monkeypatch.setattr(recovery, "get_approval_broker", lambda settings: broker, raising=False)
+    return broker
+
+
+def test_recovery_closes_the_lost_runs_pending_approval(db, seed_task, publish, settings, store, approvals):
+    task_id = _seed_stuck(db, seed_task)
+    approvals.put_pending(str(task_id), {"request_id": "old"}, 60)
+    assert _sweep(db, publish, settings, store)["requeued"] == [str(task_id)]
+    assert approvals.get_pending(str(task_id)) is None  # GET shows nothing until the new run asks
+    assert approvals.decide(str(task_id), "old", {"approved": True, "approver": "a", "reason": ""}) is False
+
+
+def test_recovery_survives_an_approval_broker_failure(db, seed_task, publish, settings, store, monkeypatch):
+    from browser_agent.execution.control import ControlUnavailable
+
+    class DownBroker:
+        def get_pending(self, task_id):
+            raise ControlUnavailable("redis down")
+
+    monkeypatch.setattr(recovery, "get_approval_broker", lambda settings: DownBroker(), raising=False)
+    task_id = _seed_stuck(db, seed_task)
+    assert _sweep(db, publish, settings, store)["requeued"] == [str(task_id)]
+    assert _task(db, task_id).status == "queued"
+
+
+def test_dlq_replay_resets_the_recovery_keys(db, seed_task, monkeypatch):
+    import browser_agent.api as api
+    from browser_agent.auth import ActorContext
+    from browser_agent.execution.control import MemoryControlChannel
+
+    monkeypatch.setattr(api, "get_control_channel", lambda settings=None: MemoryControlChannel())
+    task_id = seed_task(db, status="failed", metadata={"reliability": {
+        "attempt": 1, "recovered_count": 2, "recovery_pending": True, "last_recovered_at": NOW.isoformat(),
+        "dlq": {"status": "pending", "error": {"type": "WorkerLost", "message": "x"}}}})
+    with db() as s:
+        task = s.get(models.Task, task_id)
+        actor = ActorContext(user_id=uuid.uuid4(), tenant_id=task.tenant_id, email="op@example.com",
+                             roles=("operator",))
+        api.apply_dlq_replay(s, task, actor, "replay")
+        s.commit()
+    reliability = _task(db, task_id).metadata_["reliability"]
+    assert "recovered_count" not in reliability and "recovery_pending" not in reliability
+    assert reliability["dlq"]["status"] == "replayed" and reliability["attempt"] == 1
