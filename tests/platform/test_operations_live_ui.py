@@ -106,3 +106,146 @@ def test_failed_ticket_request_shows_not_authorised_and_opens_no_socket():
         assert page.locator("#live-status-pill").text_content() == "Live stream not authorised"
         assert page.evaluate("window.__sockets.length") == 0
         browser.close()
+
+
+def test_operations_page_has_action_approval_panel():
+    html = TestClient(create_app()).get("/operations").text
+    for element_id in ("action-approval-panel", "action-approval-kind", "action-approval-target",
+                       "action-approval-value", "action-approval-url", "action-approval-reason",
+                       "action-approval-countdown", "btn-approve-action", "btn-deny-action",
+                       "action-approval-note"):
+        assert f'id="{element_id}"' in html, element_id
+    assert ">Approve Action</button>" in html and ">Deny Action</button>" in html
+    assert "/action-approval" in html
+    assert "No action is waiting for approval." in html
+    assert "This action is no longer waiting." in html
+
+
+def test_replay_includes_step_approval():
+    import uuid
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    import browser_agent.api as api
+    from browser_agent import models
+    from browser_agent.auth import create_access_token, local_dev_actor_for_role
+
+    approval = {"status": "approved", "approver": "approver@example.com", "reason": "looks fine"}
+    now = datetime.now(timezone.utc)
+    task = SimpleNamespace(
+        id=uuid.uuid4(), tenant_id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        title="t", status="completed", correlation_id="cid", metadata_={}, artifacts=[],
+        steps=[SimpleNamespace(id=uuid.uuid4(), step_no=1, action_type="click", target="#buy",
+                               status="completed", input_data={}, output_data={"approval": approval},
+                               error_message=None, created_at=now)],
+    )
+
+    class FakeResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class FakeSession:
+        def get(self, entity, entity_id):
+            return task if entity is models.Task and entity_id == task.id else None
+
+        def execute(self, statement):
+            return FakeResult()
+
+        def close(self):
+            return None
+
+    app = create_app()
+    app.dependency_overrides[api.get_session] = lambda: FakeSession()
+    token = create_access_token(local_dev_actor_for_role("operator"))
+    res = TestClient(app).get(f"/v1/tasks/{task.id}/replay", headers={"Authorization": f"Bearer {token}"})
+    assert res.status_code == 200
+    assert res.json()["steps_visual"][0]["approval"] == approval
+
+
+PENDING = {"pending": True, "request_id": "req-1", "step_no": 4, "kind": "click", "target": "#buy-now",
+           "original_target": "#buy", "strategy": "text", "confidence": 0.82, "value": None,
+           "value_length": None, "url": "https://shop.example/cart", "reason": "purchase button",
+           "rule_id": "purchase", "requested_at": "2026-12-09T00:00:00+00:00",
+           "expires_at": "2099-01-01T00:00:00+00:00"}
+
+
+def open_approval_page(p, post_status=200):
+    html = TestClient(create_app()).get("/operations").text
+    browser = p.chromium.launch()
+    page = browser.new_page()
+    page.add_init_script(FAKE_SOCKET)
+    state = {"pending": dict(PENDING), "posts": [], "gets": 0}
+
+    def handle(route):
+        url = route.request.url
+        if url.endswith("/operations"):
+            return route.fulfill(status=200, content_type="text/html", body=html)
+        if url.endswith("/v1/auth/local-token"):
+            return route.fulfill(status=200, content_type="application/json",
+                                 body=json.dumps({"access_token": "tok", "token_type": "bearer"}))
+        if url.endswith("/live-stream/ticket"):
+            return route.fulfill(status=200, content_type="application/json",
+                                 body=json.dumps({"ticket": "tk", "expires_in": 30}))
+        if url.endswith("/v1/tasks/t1/action-approval") and route.request.method == "GET":
+            state["gets"] += 1
+            return route.fulfill(status=200, content_type="application/json", body=json.dumps(state["pending"]))
+        if "/v1/tasks/t1/action-approval/" in url and route.request.method == "POST":
+            state["posts"].append((url, json.loads(route.request.post_data or "{}")))
+            state["pending"] = {"pending": False}
+            body = {"resolved": True, "task_id": "t1", "request_id": "req-1", "approved": True}
+            return route.fulfill(status=post_status, content_type="application/json",
+                                 body=json.dumps(body if post_status == 200 else {"detail": "x"}))
+        return route.fulfill(status=503, content_type="application/json", body="{}")
+
+    page.route("http://ops.test/**", handle)
+    page.goto("http://ops.test/operations", wait_until="domcontentloaded")
+    return browser, page, state
+
+
+def test_action_approval_panel_fills_and_approves():
+    with sync_playwright() as p:
+        browser, page, state = open_approval_page(p)
+        assert page.locator("#btn-approve-action").is_disabled()
+        assert page.locator("#btn-deny-action").is_disabled()
+        page.evaluate("refreshActionApproval('t1')")
+        assert page.locator("#action-approval-kind").inner_text() == "click"
+        assert page.locator("#action-approval-target").inner_text() == "#buy-now · healed from #buy (text, 0.82)"
+        assert page.locator("#action-approval-url").inner_text() == "https://shop.example/cart"
+        assert page.evaluate("document.getElementById('action-approval-panel').dataset.requestId") == "req-1"
+        assert page.locator("#btn-approve-action").is_enabled()
+        page.fill("#action-approval-note", "ok to buy")
+        page.click("#btn-approve-action")
+        page.wait_for_function("document.getElementById('btn-approve-action').disabled")
+        url, body = state["posts"][0]
+        assert url.endswith("/v1/tasks/t1/action-approval/req-1")
+        assert body == {"approved": True, "reason": "ok to buy"}
+        assert "No action is waiting for approval." in page.locator("#action-approval-panel").inner_text()
+        browser.close()
+
+
+def test_action_approval_409_names_the_stale_request():
+    with sync_playwright() as p:
+        browser, page, state = open_approval_page(p, post_status=409)
+        page.evaluate("currentTaskId = 't1'")
+        page.evaluate("refreshActionApproval('t1')")
+        page.click("#btn-deny-action")
+        page.wait_for_function(
+            "document.getElementById('action-approval-panel').innerText.includes('This action is no longer waiting.')")
+        assert state["posts"][0][1]["approved"] is False
+        assert state["gets"] >= 2
+        browser.close()
+
+
+def test_live_approval_state_event_refreshes_the_panel():
+    with sync_playwright() as p:
+        browser, page, state = open_approval_page(p)
+        page.evaluate("currentTaskId = 't1'")
+        page.evaluate("startLiveStream('t1')")
+        page.wait_for_function("window.__sockets.length > 0")
+        page.evaluate("p => window.__emit(p)", {"type": "approval_state", "pending": True,
+                                                 "request_id": "req-1", "task_id": "t1"})
+        page.wait_for_function("document.getElementById('action-approval-panel').dataset.requestId === 'req-1'")
+        browser.close()

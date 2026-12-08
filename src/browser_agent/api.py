@@ -788,6 +788,7 @@ def get_task_replay(
             "screenshot_artifact_id": art_id,
             "screenshot_url": f"/v1/artifacts/{art_id}/content" if art_id else None,
             "dom_summary": out.get("dom_summary"),
+            "approval": out.get("approval"),
             "error_message": step.error_message,
         })
     eval_summary = None

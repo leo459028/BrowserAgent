@@ -471,6 +471,7 @@
                   <div class="label">Span ID</div><div id="step-viewer-span" class="value" style="font-family:monospace;">-</div>
                   <div class="label">DOM Summary</div><div id="step-viewer-dom" class="value" style="font-size:12px;">-</div>
                   <div class="label">Self-Healing</div><div id="step-viewer-healing" class="value">-</div>
+                  <div class="label">Approval</div><div id="step-viewer-approval" class="value">-</div>
                 </div>
               </div>
               <div>
@@ -493,6 +494,26 @@
                 <button id="btn-pause-takeover" class="secondary" style="min-height:28px; font-size:12px; padding:0 8px;" disabled>Pause & Take Over (HITL)</button>
                 <button id="btn-resume-takeover" style="min-height:28px; font-size:12px; padding:0 8px; background:var(--ok); border-color:var(--ok);" disabled>Resume Automation</button>
                 <button id="btn-abort-task" class="danger" style="min-height:28px; font-size:12px; padding:0 10px;" disabled>Abort</button>
+              </div>
+            </div>
+            <div id="action-approval-panel" style="border:1px solid var(--line); border-radius:4px; padding:8px; background:#fff; margin-bottom:8px; font-size:12px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+                <span style="font-weight:700;">Action Approval</span>
+                <span id="action-approval-countdown" class="muted">-</span>
+              </div>
+              <div id="action-approval-state" class="muted">No action is waiting for approval.</div>
+              <div class="kv" style="margin:4px 0;">
+                <div class="label">Kind</div><div id="action-approval-kind" class="value">-</div>
+                <div class="label">Target</div><div id="action-approval-target" class="value" style="font-family:monospace;">-</div>
+                <div class="label">Value</div><div id="action-approval-value" class="value">-</div>
+                <div class="label">URL</div><div id="action-approval-url" class="value">-</div>
+                <div class="label">Reason</div><div id="action-approval-reason" class="value">-</div>
+              </div>
+              <div id="action-approval-message" class="error-text"></div>
+              <div style="display:flex; gap:6px; align-items:center; margin-top:4px;">
+                <input id="action-approval-note" placeholder="Optional note for the decision..." style="min-height:28px; font-size:12px; min-width:180px; padding:0 8px;" />
+                <button id="btn-approve-action" style="min-height:28px; font-size:12px; padding:0 8px; background:var(--ok); border-color:var(--ok);" disabled>Approve Action</button>
+                <button id="btn-deny-action" class="danger" style="min-height:28px; font-size:12px; padding:0 8px;" disabled>Deny Action</button>
               </div>
             </div>
             <div id="live-screen-container" style="position:relative; min-height:180px; display:flex; align-items:center; justify-content:center; background:#000; border-radius:4px; overflow:hidden;">
@@ -1008,6 +1029,7 @@
       $("approve").disabled = !isPending;
       $("approve").title = isPending ? "Click to approve this task" : `Cannot approve: task is already ${task.status}`;
 
+      refreshActionApproval(task.id);
       const isExecuting = task.status === "executing";
       if (isExecuting) {
         startLiveStream(task.id);  // async: fetches a ticket, then opens the socket
@@ -1337,6 +1359,8 @@
           healingDiv.textContent = "None (Original selector matched)";
         }
       }
+      const approvalDiv = $("step-viewer-approval");
+      if (approvalDiv) approvalDiv.textContent = step.approval ? approvalLine(step.approval) : "-";
 
 
       const previewDiv = $("step-viewer-screenshot");
@@ -1927,6 +1951,8 @@
               stopLiveStream();
             } else if (payload.type === "takeover_state") {
               applyTakeoverState(!!payload.paused);
+            } else if (payload.type === "approval_state") {
+              refreshActionApproval(taskId);
             }
           } catch (e) {}
         };
@@ -1991,6 +2017,94 @@
           if (placeholder) placeholder.style.display = "none";
         }
       } catch (e) {}
+    }
+
+    // --- v1.5.1 Action Approval: a gated step waits here for an approver's decision ---
+    let actionApprovalTimer = null;
+
+    function approvalLine(approval) {
+      let line = `Approval: ${approval.status || "-"}`;
+      if (approval.approver) line += ` by ${approval.approver}`;
+      if (approval.reason) line += ` — ${approval.reason}`;
+      return line;
+    }
+
+    function renderActionApproval(taskId, data) {
+      const panel = $("action-approval-panel");
+      if (!panel) return;
+      clearInterval(actionApprovalTimer);
+      actionApprovalTimer = null;
+      const pending = !!(data && data.pending);
+      if (pending && panel.dataset.requestId !== data.request_id) $("action-approval-message").textContent = "";
+      panel.dataset.taskId = taskId || "";
+      panel.dataset.requestId = pending ? data.request_id : "";
+      $("action-approval-state").textContent = pending
+        ? `Step ${data.step_no ?? "-"} is waiting for approval.`
+        : "No action is waiting for approval.";
+      let target = "-";
+      let value = "-";
+      if (pending) {
+        target = data.target || "-";
+        if (data.original_target && data.original_target !== data.target) {
+          target += ` · healed from ${data.original_target} (${data.strategy || "-"}, ${data.confidence ?? "-"})`;
+        }
+        if (data.value !== null && data.value !== undefined) value = String(data.value);
+        else if (data.value_length !== null && data.value_length !== undefined) value = `(hidden, ${data.value_length} characters)`;
+      }
+      $("action-approval-kind").textContent = pending ? (data.kind || "-") : "-";
+      $("action-approval-target").textContent = target;
+      $("action-approval-value").textContent = value;
+      $("action-approval-url").textContent = pending ? (data.url || "-") : "-";
+      $("action-approval-reason").textContent = pending ? (data.reason || "-") : "-";
+      $("btn-approve-action").disabled = !pending;
+      $("btn-deny-action").disabled = !pending;
+      const countdown = $("action-approval-countdown");
+      countdown.textContent = "-";
+      if (pending && data.expires_at) {
+        const expiresAt = new Date(data.expires_at).getTime();
+        const tick = () => {
+          const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+          countdown.textContent = left > 0 ? `Expires in ${left}s` : "Expired";
+          if (left <= 0) { clearInterval(actionApprovalTimer); actionApprovalTimer = null; }
+        };
+        tick();
+        actionApprovalTimer = setInterval(tick, 1000);
+      }
+    }
+
+    async function refreshActionApproval(taskId) {
+      if (!taskId) return;
+      try {
+        const data = await getJson(`/v1/tasks/${taskId}/action-approval`, {}, "approver");
+        if (currentTaskId && currentTaskId !== taskId) return;  // another task was selected meanwhile
+        renderActionApproval(taskId, data);
+      } catch (e) {
+        if (!currentTaskId || currentTaskId === taskId) renderActionApproval(taskId, {pending: false});
+      }
+    }
+
+    async function decideActionApproval(approved) {
+      const panel = $("action-approval-panel");
+      const taskId = panel.dataset.taskId;
+      const requestId = panel.dataset.requestId;
+      if (!taskId || !requestId) return;
+      $("btn-approve-action").disabled = true;
+      $("btn-deny-action").disabled = true;
+      const reason = ($("action-approval-note").value || "").trim();
+      try {
+        await getJson(`/v1/tasks/${taskId}/action-approval/${encodeURIComponent(requestId)}`, {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({approved, reason}),
+        }, "approver");
+        $("action-approval-note").value = "";
+        $("action-approval-message").textContent = "";
+      } catch (err) {
+        $("action-approval-message").textContent = String(err.message).startsWith("409")
+          ? "This action is no longer waiting."
+          : `Decision failed: ${err.message}`;
+      }
+      await refreshActionApproval(taskId);
     }
 
     // --- V1.4 雙向接管 (HITL) 互動控制 ---
@@ -2190,6 +2304,8 @@
     if ($("btn-pause-takeover")) $("btn-pause-takeover").addEventListener("click", pauseTakeover);
     if ($("btn-resume-takeover")) $("btn-resume-takeover").addEventListener("click", resumeTakeover);
     if ($("btn-send-keys")) $("btn-send-keys").addEventListener("click", sendRemoteKeys);
+    if ($("btn-approve-action")) $("btn-approve-action").addEventListener("click", () => decideActionApproval(true));
+    if ($("btn-deny-action")) $("btn-deny-action").addEventListener("click", () => decideActionApproval(false));
     if ($("create-matrix-task")) $("create-matrix-task").addEventListener("click", createMatrixTask);
     if ($("refresh-matrix")) $("refresh-matrix").addEventListener("click", refreshMatrixSummary);
     if ($("refresh-dlp")) $("refresh-dlp").addEventListener("click", refreshDlpStatus);
