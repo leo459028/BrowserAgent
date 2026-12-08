@@ -71,6 +71,7 @@ async def run_governed(
                     tracker.bind(request.id, step_no, str(step.get("action")))
                     await gs.act(request)
                     sink.note_step(step_no, {"dom_summary": f"URL: {gs.state.url}", "browser_engine": engine})
+                await gs.checkpoint()  # a command sent during the last step is applied before the run ends
             except GuardError as exc:
                 if not isinstance(exc, SessionAborted) and not is_infrastructure(exc, sink):
                     try:  # end-of-run HTML for a deterministic failure, once
