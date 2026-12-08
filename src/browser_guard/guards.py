@@ -124,23 +124,31 @@ async def install_network_guard(
 
 def _mask_script(mask_selectors: Sequence[str]) -> str:
     css = ",\n".join(mask_selectors) + " { " + _MASK_DECLARATIONS + " }"
-    return (
-        "(() => {\n"
-        f"  const css = {json.dumps(css)};\n"
-        "  const install = () => {\n"
-        "    const root = document.documentElement;\n"
-        "    if (!root) return false;\n"
-        "    if (document.querySelector('style[data-browser-guard=\"dlp\"]')) return true;\n"
-        "    const style = document.createElement('style');\n"
-        "    style.setAttribute('data-browser-guard', 'dlp');\n"
-        "    style.textContent = css;\n"
-        "    (document.head || root).appendChild(style);\n"
-        "    return true;\n"
-        "  };\n"
-        "  if (!install()) document.addEventListener('DOMContentLoaded', install, { once: true });\n"
-        "  document.addEventListener('DOMContentLoaded', install, { once: true });\n"
-        "})();\n"
-    )
+    return f"""(() => {{
+  const css = {json.dumps(css)};
+  const install = () => {{
+    const root = document.documentElement;
+    if (!root) return false;
+    if (!document.querySelector('style[data-browser-guard="dlp"]')) {{
+      const style = document.createElement('style');
+      style.setAttribute('data-browser-guard', 'dlp');
+      style.textContent = css;
+      (document.head || root).appendChild(style);
+    }}
+    return true;
+  }};
+  if (!install()) {{
+    // No <html> element yet: install the moment the parser creates it.
+    const observer = new MutationObserver(() => {{ if (install()) observer.disconnect(); }});
+    observer.observe(document, {{ childList: true, subtree: true }});
+  }}
+  document.addEventListener('DOMContentLoaded', install, {{ once: true }});
+  // Firefox reuses the Window of a frame's initial about:blank document for the next
+  // same-origin document without running init scripts again; a listener on the window
+  // still fires for that document.
+  window.addEventListener('DOMContentLoaded', install, true);
+}})();
+"""
 
 
 async def install_dlp_mask(context: Any, mask_selectors: Sequence[str] = DEFAULT_MASK_SELECTORS) -> None:
