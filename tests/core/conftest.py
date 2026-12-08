@@ -99,6 +99,50 @@ async def assert_never_reached_blocked_host(page, site, before: int) -> None:
     assert await page.get_by_role("heading", name="Page Two").count() == 0
 
 
+def events(gs):
+    return gs.config.event_sink.events
+
+
+def types_of(gs):
+    return [e.type for e in events(gs)]
+
+
+async def close(gs):
+    """Exit a session opened by make_session now; teardown then skips it."""
+    if not getattr(gs, "_test_closed", False):
+        gs._test_closed = True
+        await gs._test_cm.__aexit__(None, None, None)
+
+
+@pytest.fixture
+async def make_session(site, engine, tmp_path):
+    from browser_guard.artifacts import LocalArtifactStore
+    from browser_guard.browser import LocalBrowserProvider
+    from browser_guard.session import GovernedSession, SessionConfig
+
+    opened = []
+
+    async def factory(**overrides):
+        kwargs = {
+            "allow_domains": site.allow_domains,
+            "browser": LocalBrowserProvider(engine),
+            "artifact_store": LocalArtifactStore(tmp_path),
+        }
+        kwargs.update(overrides)
+        cm = GovernedSession.open(SessionConfig(**kwargs))
+        gs = await cm.__aenter__()
+        gs._test_cm = cm
+        opened.append(gs)
+        return gs
+
+    yield factory
+    for gs in reversed(opened):
+        try:
+            await close(gs)
+        except Exception:
+            pass
+
+
 def pytest_generate_tests(metafunc):
     if "engine" in metafunc.fixturenames:
         engines = ENGINES if metafunc.definition.get_closest_marker("all_engines") else ["chromium"]
