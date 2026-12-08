@@ -316,7 +316,7 @@ asyncio.run(main())
 
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **57 modules and 325 tests** (including 14 `browser_guard` core modules with 126 tests under `tests/core/` and 13 platform-on-core modules with 96 tests under `tests/platform/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering, the governed session core and the worker running on it:
+BrowserAgent includes a comprehensive automated test suite consisting of **59 modules and 336 tests** (including 14 `browser_guard` core modules with 126 tests under `tests/core/` and 15 platform-on-core modules with 107 tests under `tests/platform/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering, the governed session core and the worker running on it:
 
 ```bash
 # Execute full test suite

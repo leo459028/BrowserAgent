@@ -231,6 +231,7 @@ The `audit_logs` table records an append-only timeline of operational events:
 | `task.paused_for_hitl` / `task.resumed_from_hitl` | Operator pause and resume requests. |
 | `task.dlq_replayed` | Failed DLQ task requeued for execution. |
 | `task.dlq_quarantined` | Poisoned task isolated from bulk retry flows. |
+| `task.queue_publish_failed` | The queue message for an approve or DLQ replay could not be published after the commit; the task returned to `pending_approval` / `failed` (`payload.error`, `payload.reverted_to`). |
 | `scheduled_task.created` / `scheduled_task.updated` | Cron schedule registered or modified. |
 | `scheduled_task.triggered` / `scheduled_task.manual_triggered` / `scheduled_task.skipped` | Cron dispatcher run, **Run Now**, or a run skipped by the concurrency policy. |
 | `session.revoked` | Browser credentials marked revoked in vault. |

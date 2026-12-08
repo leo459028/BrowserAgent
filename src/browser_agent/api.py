@@ -62,7 +62,7 @@ from .kafka import get_bus
 from .logging import configure_logging
 from .audit import write_audit
 from .reliability import get_reliability_store
-from .services.tasks import latest_attempt_steps, set_task_status
+from .services.tasks import QueuePublishError, commit_then_publish, latest_attempt_steps, set_task_status
 from .services.artifacts import build_artifact_store_from_settings
 from .metrics import HTTP_DURATION, HTTP_REQUESTS, PRODUCTION_READINESS
 from .request_context import (
@@ -557,9 +557,11 @@ def replay_dlq_task(
     if not is_replayable_dlq_task(task):
         raise HTTPException(status_code=409, detail="task is not replayable from DLQ")
     replay = apply_dlq_replay(session, task, actor, note="DLQ replay")
-    session.flush()
-    publish_replay_event(bus, task, actor, "DLQ replay")
-    session.commit()
+    try:
+        commit_then_publish(session, task, lambda: publish_replay_event(bus, task, actor, "DLQ replay"),
+                            revert_status="failed", actor=actor.email)
+    except QueuePublishError as exc:
+        raise HTTPException(status_code=503, detail=f"task queue unavailable: {exc}")
     return {
         "task_id": str(task.id),
         "status": task.status,
@@ -591,7 +593,12 @@ def bulk_replay_dlq_tasks(
             skipped.append({"task_id": str(task.id), "reason": "not_replayable"})
             continue
         apply_dlq_replay(session, task, actor, note=note)
-        publish_replay_event(bus, task, actor, note)
+        try:
+            commit_then_publish(session, task, lambda: publish_replay_event(bus, task, actor, note),
+                                revert_status="failed", actor=actor.email)
+        except QueuePublishError:
+            skipped.append({"task_id": str(task.id), "reason": "queue_unavailable"})
+            continue
         replayed.append({"task_id": str(task.id), "status": task.status})
     session.commit()
     return {"replayed": replayed, "skipped": skipped}
@@ -1041,6 +1048,8 @@ def approve_task(
             actor_payload=actor_request_payload(actor),
         )
         session.commit()
+    except QueuePublishError as exc:
+        raise HTTPException(status_code=503, detail=f"task queue unavailable: {exc}")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc))
@@ -1169,9 +1178,13 @@ def create_scheduled_task(
 def update_scheduled_task(
     schedule_id: str,
     req: ScheduledTaskUpdateRequest,
-    actor: ActorContext = Depends(require_roles("creator", "admin")),
+    actor: ActorContext = Depends(require_roles("creator", "operator", "admin")),
     session: Session = Depends(get_session),
 ):
+    # Operators pause and resume schedules; changing what a schedule runs stays with creator / admin.
+    if not set(actor.roles).intersection({"creator", "admin"}):
+        if req.model_dump(exclude_unset=True).keys() - {"is_active"}:
+            raise HTTPException(status_code=403, detail="insufficient role")
     if req.task_template is not None:
         _validate_template_plan(req.task_template)
     sched = session.get(models.ScheduledTask, uuid.UUID(schedule_id))

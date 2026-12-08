@@ -21,9 +21,9 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (57 Modules, 325 Tests)
+## Test Suite Catalog (59 Modules, 336 Tests)
 
-The project includes 57 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`, 13 platform-on-core modules under `tests/platform/`). Without `TEST_REDIS_URL` the 10 Redis tests are skipped (315 run). covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
+The project includes 59 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`, 15 platform-on-core modules under `tests/platform/`). Without `TEST_REDIS_URL` the 10 Redis tests are skipped (326 run). covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
@@ -88,7 +88,7 @@ python examples/governed_session_demo.py
 | `tests/core/test_tracing.py` | One OpenTelemetry span per action without arguments; no-op without `opentelemetry`. |
 | `tests/core/test_demo.py` | `examples/governed_session_demo.py` runs with no infrastructure and writes the expected event log without the demo password. |
 
-## Platform-on-Core Tests (`tests/platform`, 96 Tests)
+## Platform-on-Core Tests (`tests/platform`, 107 Tests)
 
 These tests run the real `TaskRunner`, event sink and adapters against a SQLite database (`tests/platform/conftest.py`: `StaticPool`, UUID compiled as `CHAR(32)`, ARRAY as JSON) and the same local HTTP site as `tests/core` (real Chromium, Firefox for the engine test). No Docker is needed except for the Redis module.
 
@@ -117,6 +117,8 @@ docker compose exec -T api pytest tests/platform -q
 | `tests/platform/test_kms_fail_closed.py` | Exact 32-byte local key, AWS failures raise and round trip uses the client, Vault Transit calls and round trip, empty token / HTTP error raise, no mock key strings, status `unavailable` instead of raising, plaintext session rejected, `/readyz` `checks.kms`, sessions listed as `invalid`, trace download needs operator or admin. |
 | `tests/platform/test_operations_live_ui.py` | Real Chromium against the rendered `/operations` page with a stand-in WebSocket: a live frame with `paused: true` enables **Resume Automation** and shows `PAUSED (HITL)`; `paused: false` returns to `AUTO`. |
 | `tests/platform/test_final_review_fixes.py` | A DLQ replay clears a stale control command; the live stream unsubscribes when the viewer disconnects (real uvicorn server); a task without sessions runs with a wrong-length local key. |
+| `tests/platform/test_publish_after_commit.py` | Approve, DLQ replay and bulk replay publish only after the `queued` status is committed (the fake bus reads the task through its own connection, as the worker does); a failed approve publish returns the task to `pending_approval` with `task.queue_publish_failed`. |
+| `tests/platform/test_schedule_toggle_roles.py` | An operator pauses and resumes a schedule (`PATCH {is_active}`); an operator changing name, cron, policy or template gets `403`; creator and admin still edit; approver gets `403`. |
 
 Helpers: `tests/platform/runner_helpers.py` (settings, run, plan injection, loaders), `tests/platform/control_live_cases.py` (cases shared by the memory and Redis modules).
 

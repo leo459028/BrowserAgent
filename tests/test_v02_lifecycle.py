@@ -206,6 +206,9 @@ class _FakeSession:
             if hasattr(obj, "id") and getattr(obj, "id") is None:
                 setattr(obj, "id", uuid.uuid4())
 
+    def commit(self):  # approve commits before publishing (v1.5.0)
+        self.flush()
+
 
 class _FakeBus:
     def __init__(self):

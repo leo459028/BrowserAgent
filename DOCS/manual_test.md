@@ -172,7 +172,7 @@ No task is created.
 5. Run a third task with `use_session="manual-demo"` and approve it: it ends `failed` with `metadata.error.type` `VaultError` and no browser step runs.
 
 ### Step 9: Regression pass
-- **Scheduled Tasks (Cron Engine)**: **Create Schedule** (e.g., `*/5 * * * *` with the default template), **Run Now** creates a task, **Evaluate Due** runs. Known issue (pre-existing, also on v1.4.2): the schedule **Pause** / **Resume** button sends the request as `operator`, while `PATCH /v1/scheduled-tasks/{id}` requires `creator` or `admin`, so it returns `403 insufficient role`; toggle `is_active` through the API as `creator` or `admin` instead.
+- **Scheduled Tasks (Cron Engine)**: **Create Schedule** (e.g., `*/5 * * * *` with the default template), **Run Now** creates a task, **Pause** / **Resume** toggles `is_active` (sent as `operator`, which may change only `is_active`), **Evaluate Due** runs.
 - **Production Alerting Center**: **Refresh**, **Test Dispatch** reports the dispatch result.
 - **Trace Inspector**: as in Step 5.
 - **Reliability / DLQ**: **Refresh DLQ**; replay and quarantine work for an infrastructure-failed task (if any).

@@ -9,7 +9,7 @@ from .metrics import TASK_CREATED
 from .planner import CALLER_PLANNER_METADATA, validate_caller_plan
 from .policy import evaluate_task_policy
 from .security import inspect_instructions
-from .services.tasks import APPROVABLE_STATUSES, set_task_status, set_task_status_with_audit
+from .services.tasks import APPROVABLE_STATUSES, commit_then_publish, set_task_status, set_task_status_with_audit
 
 class Orchestrator:
     def __init__(self, session: Session, bus):
@@ -139,6 +139,7 @@ class Orchestrator:
     ) -> models.Approval:
         if task.status not in APPROVABLE_STATUSES:
             raise ValueError(f"cannot approve task in status {task.status}")
+        previous_status = task.status
 
         approval = models.Approval(task_id=task.id, approved_by=approved_by_label, note=note)
         task.approved_by = approved_by_user_id
@@ -201,9 +202,7 @@ class Orchestrator:
                 "priority": task_priority,
             }
         self.session.add(task)
-        self.session.flush()
-
-        self.bus.publish(topic, str(task.id), {
+        event = {
             "event_id": str(uuid.uuid4()),
             "event_type": "task.queued",
             "task_id": str(task.id),
@@ -214,5 +213,7 @@ class Orchestrator:
             "note": note,
             "correlation_id": getattr(task, "correlation_id", None),
             **(actor_payload or {}),
-        })
+        }
+        commit_then_publish(self.session, task, lambda: self.bus.publish(topic, str(task.id), event),
+                            revert_status=previous_status, actor=approved_by_label)
         return approval

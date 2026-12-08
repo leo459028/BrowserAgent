@@ -215,6 +215,9 @@ class _FakeSession:
     def flush(self):
         return None
 
+    def commit(self):  # approve commits before publishing (v1.5.0)
+        return None
+
 
 class _FakeBus:
     def __init__(self):

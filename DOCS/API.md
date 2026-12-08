@@ -226,7 +226,7 @@ Requires authenticated actor. Retrieves detailed task status and execution resul
 
 ### `POST /v1/tasks/{task_id}/approve`
 
-Requires `approver` or `admin` role. Transitions a task from `pending_approval` to `queued`, routing it to the appropriate priority Kafka topic.
+Requires `approver` or `admin` role. Transitions a task from `pending_approval` to `queued`, routing it to the appropriate priority Kafka topic. The `queued` status is committed before the Kafka message is published, so the worker always reads `queued`. If publishing fails, the task returns to `pending_approval`, a `task.queue_publish_failed` audit entry is written, and the route returns `503 task queue unavailable: ...` (approve again once Kafka is back).
 
 **Task statuses**: `pending_approval`, `blocked`, `queued`, `executing`, `completed`, `review` (evaluation did not pass), `failed`, `aborted`. A deterministic failure (selector not found, navigation blocked, policy denial, invalid caller plan, vault error) ends the task `failed` with `metadata.error = {"type", "message", "step_no"}`, no retry and no DLQ entry. Infrastructure errors (browser crash, audit store unavailable, unexpected exceptions) are retried up to `MAX_TASK_RETRIES` attempts and then sent to the DLQ.
 
@@ -234,7 +234,7 @@ Requires `approver` or `admin` role. Transitions a task from `pending_approval` 
 
 Requires `approver`, `operator`, or `admin` role. Returns an immutable timeline of audit events associated with the task.
 
-Since v1.5.0 every `browser_guard` session event is audited as `guard.<event type>` with the redacted event payload plus `seq`, `session_id`, `attempt`, `correlation_id` and, when bound to a step, `step_no`. Common actions: `guard.session.started`, `guard.action.requested`, `guard.action.decided`, `guard.action.completed`, `guard.action.failed`, `guard.action.healed`, `guard.navigation.blocked`, `guard.control.paused`, `guard.control.resumed`, `guard.control.aborted`, `guard.human.action`, `guard.approval.requested`, `guard.approval.resolved`, `guard.budget.exceeded`, `guard.raw.accessed`, `guard.session.ended`. Artifact writes are audited as `task.artifact_written`. Platform actions remain: `task.created`, `task.pending_approval`, `task.blocked`, `task.approved`, `task.queued`, `task.plan_fallback_used`, `task.skill_resolution`, `task.execution_started`, `task.evaluated`, `task.completed`, `task.review_required`, `task.failed`, `task.aborted`, `task.self_healed`, `task.human_intervened`, `task.abort_requested`, `task.paused_for_hitl`, `task.resumed_from_hitl`, `task.dlq`, `task.dlq_replayed`, `task.dlq_quarantined`.
+Since v1.5.0 every `browser_guard` session event is audited as `guard.<event type>` with the redacted event payload plus `seq`, `session_id`, `attempt`, `correlation_id` and, when bound to a step, `step_no`. Common actions: `guard.session.started`, `guard.action.requested`, `guard.action.decided`, `guard.action.completed`, `guard.action.failed`, `guard.action.healed`, `guard.navigation.blocked`, `guard.control.paused`, `guard.control.resumed`, `guard.control.aborted`, `guard.human.action`, `guard.approval.requested`, `guard.approval.resolved`, `guard.budget.exceeded`, `guard.raw.accessed`, `guard.session.ended`. Artifact writes are audited as `task.artifact_written`. Platform actions remain: `task.created`, `task.pending_approval`, `task.blocked`, `task.approved`, `task.queued`, `task.plan_fallback_used`, `task.skill_resolution`, `task.execution_started`, `task.evaluated`, `task.completed`, `task.review_required`, `task.failed`, `task.aborted`, `task.self_healed`, `task.human_intervened`, `task.abort_requested`, `task.paused_for_hitl`, `task.resumed_from_hitl`, `task.dlq`, `task.dlq_replayed`, `task.dlq_quarantined`, `task.queue_publish_failed`.
 
 ### `GET /v1/tasks/{task_id}/replay`
 
@@ -437,7 +437,7 @@ Requires `admin` role. Forces leadership migration to a specified backup node fo
 
 - `POST /v1/scheduled-tasks`: Creates an automated Cron schedule.
 - `GET /v1/scheduled-tasks`: Lists active schedules for the current tenant.
-- `PATCH /v1/scheduled-tasks/{schedule_id}`: Modifies schedule parameters or pauses by setting `is_active: false`.
+- `PATCH /v1/scheduled-tasks/{schedule_id}`: Modifies schedule parameters or pauses by setting `is_active: false`. `creator` and `admin` may change any field; `operator` may change only `is_active` (pause / resume; any other field returns `403 insufficient role`).
 - `POST /v1/scheduled-tasks/{schedule_id}/run`: Manually dispatches an immediate run of a scheduled task.
 - `POST /v1/scheduled-tasks/evaluate`: Manually triggers evaluation of all scheduled tasks.
 
@@ -457,8 +457,8 @@ Unencrypted (plaintext) session payloads are rejected; sessions created under `K
 
 - `GET /v1/reliability`: Retrieves reliability configuration and rate limits.
 - `GET /v1/dlq/tasks`: Lists tasks present in the Dead Letter Queue (infrastructure failures after the last attempt; tasks that failed deterministically are not listed).
-- `POST /v1/dlq/tasks/{task_id}/replay`: Replays an individual failed DLQ task. Any control command still queued for the task (`ba:control:{task_id}`) is cleared first, so a stale Pause or Abort does not reach the replay.
-- `POST /v1/dlq/tasks/bulk-replay`: Bulk replays a list of failed tasks.
+- `POST /v1/dlq/tasks/{task_id}/replay`: Replays an individual failed DLQ task. Any control command still queued for the task (`ba:control:{task_id}`) is cleared first, so a stale Pause or Abort does not reach the replay. The `queued` status is committed before the message is published; if publishing fails the task returns to `failed` (`task.queue_publish_failed` audit) and the route returns `503`.
+- `POST /v1/dlq/tasks/bulk-replay`: Bulk replays a list of failed tasks, committing and publishing each task in turn; a task whose message cannot be published returns to `failed` and is listed in `skipped` with reason `queue_unavailable`.
 - `POST /v1/dlq/tasks/{task_id}/quarantine`: Isolates a poisoned task into quarantine.
 
 ---
@@ -481,6 +481,8 @@ Artifact types written by the worker: `screenshot`, `html` (end-of-run page capt
 | `POST /v1/tasks/{id}/approve` | | ✓ | | ✓ |
 | `GET /v1/tasks/{id}/audit`, `GET /v1/tasks/{id}/replay` | | ✓ | ✓ | ✓ |
 | `POST /v1/tasks/{id}/{pause,interact,resume,abort}` | | | ✓ | ✓ |
+| `PATCH /v1/scheduled-tasks/{id}` (any field) | ✓ | | | ✓ |
+| `PATCH /v1/scheduled-tasks/{id}` (`is_active` only) | ✓ | | ✓ | ✓ |
 | `GET /v1/tasks/{id}/live-frame` | ✓ | ✓ | ✓ | ✓ |
 | `GET /v1/artifacts/{id}/content` (non-trace) | ✓ | ✓ | ✓ | ✓ |
 | `GET /v1/artifacts/{id}/content` (`trace`) | | | ✓ | ✓ |

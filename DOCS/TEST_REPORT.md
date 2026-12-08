@@ -80,7 +80,7 @@ After the fixes: `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` → `325 p
 - The Vault KMS provider is tested against a stubbed transport only (no real Vault server in these runs).
 - `masked_elements_count` in `GET /v1/ops/dlp/status` is not driven by task execution.
 - Control commands are applied between steps: a pause or abort waits for the running step, and one sent during the last step is never applied.
-- Pre-existing, found in the walkthrough: approve publishes before commit (a task can stay `queued`); the schedule Pause/Resume button gets `403`.
+- Pre-existing, found in the walkthrough and fixed afterwards (section 6): approve and DLQ replay published before commit (a task could stay `queued`); the schedule Pause/Resume button got `403`.
 - Timing on Windows: `time.monotonic` ticks about every 15.6 ms; one test allows 20 ms below a 300 ms wait. Under heavy concurrent load (two full suites at once) some Playwright tests time out (`Page.goto` 1000 ms, `net::ERR_FAILED`) and `test_failure_classes.py::test_second_attempt_adds_rows_and_api_shows_the_latest` failed once; each passes alone and the sequential full runs above are clean.
 
 ---

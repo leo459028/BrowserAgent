@@ -202,8 +202,8 @@ A worker that dies mid-task (OOM kill, node loss) leaves the task in `executing`
 1. Confirm no worker holds it: the task lock expires after `TASK_LOCK_TTL_SECONDS` once the heartbeat stops; check worker logs for the task id.
 2. Submit a new task with the same payload (or replay it from the DLQ if it was published there). A retry or replay runs the plan again **from step 1**, so plans must be safe to repeat.
 
-### Task Stuck in `queued` After Approval
-Known race (pre-existing): `POST /v1/tasks/{id}/approve` publishes the Kafka message before its database transaction commits. A worker that consumes the message first still reads `pending_approval`, skips the task and commits the offset, so the task stays `queued` with no message left. Observed once during the v1.5.0 walkthrough. Symptom: `queued` for minutes while consumer lag (`kafka-consumer-groups --describe --all-groups`) is `0`. Remedy: create the task again (nothing re-publishes an approved task today).
+### Approve or Replay Returns `503 task queue unavailable`
+Since v1.5.0, approve and DLQ replay commit the `queued` status first and publish the Kafka message second (before that, a worker could read the message before the commit, skip the task and leave it stuck in `queued`). If publishing fails, the task returns to its previous status (`pending_approval`, or `failed` for a replay) with a `task.queue_publish_failed` audit entry. Remedy: restore Kafka (`docker compose restart zookeeper kafka api worker` for stale sessions), then approve or replay again.
 
 ### Redis Down: Control Routes Return `503`
 With `RELIABILITY_STORE=redis`, Pause, Resume, Interact, Abort and live-frame return `503 control channel unavailable` and the live-stream WebSocket closes with code `1011` while Redis is unreachable. A running task's control check also fails (`ControlUnavailable`); that is an infrastructure error, so the attempt is retried up to `MAX_TASK_RETRIES` and then sent to the DLQ (replay it after Redis is back). Restore Redis (`docker compose restart redis`), then retry the command. Commands queued in `ba:control:{task_id}` expire after one hour.
