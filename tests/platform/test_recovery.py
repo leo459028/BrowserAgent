@@ -235,6 +235,71 @@ def test_lost_lock_after_the_last_attempt_does_not_fail_or_dlq(monkeypatch):
     assert failed == [] and dlq == []
 
 
+def _locked_task_reads(db):
+    """Capture every ORM SELECT on tasks and whether it is FOR UPDATE (compiled for PostgreSQL)."""
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+
+    reads = []
+
+    def capture(state):
+        if state.is_select and "FROM tasks" in str(state.statement):
+            reads.append("FOR UPDATE" in str(state.statement.compile(dialect=postgresql.dialect())))
+
+    event.listen(db, "do_orm_execute", capture)
+    return reads
+
+
+def test_reaper_rereads_the_executing_task_with_a_row_lock(db, seed_task, publish, settings, store):
+    _seed_stuck(db, seed_task)
+    reads = _locked_task_reads(db)
+    result = _sweep(db, publish, settings, store)
+    assert len(result["requeued"]) == 1
+    assert True in reads  # the re-read before the write is SELECT ... FOR UPDATE
+
+
+def test_reaper_rereads_the_stale_queued_task_with_a_row_lock(db, seed_task, publish, settings, store):
+    _seed_stuck(db, seed_task, status="queued", age_seconds=1000)
+    reads = _locked_task_reads(db)
+    result = _sweep(db, publish, settings, store)
+    assert len(result["republished"]) == 1
+    assert True in reads
+
+
+def test_reaper_skips_a_task_whose_run_finished_before_the_row_lock(db, seed_task, publish, published,
+                                                                    settings, store, monkeypatch):
+    # The dying run commits `completed` after the candidate query, before the reaper's locked re-read.
+    task_id = _seed_stuck(db, seed_task)
+    original = recovery._lock_task_row
+
+    def finish_then_lock(session, tid):
+        with db() as other:
+            other.get(models.Task, tid).status = "completed"
+            other.commit()
+        return original(session, tid)
+
+    monkeypatch.setattr(recovery, "_lock_task_row", finish_then_lock)
+    result = _sweep(db, publish, settings, store)
+    assert result["requeued"] == [] and published == []
+    task = _task(db, task_id)
+    assert task.status == "completed" and task.metadata_["reliability"]["run_id"] == "lost-run"
+
+
+def test_duplicate_delivery_that_loses_the_lock_changes_nothing(db, seed_task, monkeypatch):
+    reliability = {"attempt": 3, "run_id": "winner", "recovery_pending": True}
+    task_id = seed_task(db, status="queued", metadata={"reliability": dict(reliability)})
+    shared = MemoryReliabilityStore()
+    assert shared.acquire_lock(f"task:{task_id}", "worker-local:winner", 300)
+    calls = []
+    monkeypatch.setattr(consumer, "get_session_factory", lambda: db)
+    monkeypatch.setattr(consumer, "run_task", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(consumer, "get_reliability_store", lambda settings=None: shared)
+    consumer.handle_task_message({"task_id": str(task_id)}, get_settings())
+    assert calls == []
+    metadata = _task(db, task_id).metadata_
+    assert metadata["reliability"] == reliability and "trace_context" not in metadata
+
+
 def test_maybe_sweep_respects_interval_and_lease(monkeypatch, settings, store):
     sweeps = []
     monkeypatch.setattr(recovery, "get_reliability_store", lambda s=None: store)

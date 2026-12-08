@@ -89,15 +89,9 @@ def handle_task_message(event: dict, settings) -> None:
             "span_id": worker_span_id,
             "parent_span_id": parent_span_id,
         }
-        metadata = {**(task.metadata_ or {}), "trace_context": updated_trace_context}
-        reliability = dict(metadata.get("reliability") or {})
-        first_attempt = 1
-        if reliability.pop("recovery_pending", False):
-            first_attempt = int(reliability.get("attempt") or 0) + 1
-            metadata["reliability"] = reliability
-        task.metadata_ = metadata
-        session.add(task)
-        session.commit()
+        # No write here: the trace context and the recovery flag are written only once the task lock
+        # is ours (_claim_task), so a duplicate delivery that loses the lock race changes nothing.
+        session.rollback()
 
         logger.info(
             "worker received task",
@@ -111,11 +105,11 @@ def handle_task_message(event: dict, settings) -> None:
                 "service_name": "browser-agent-worker",
                 "service_version": getattr(settings, "app_version", "1.1.0"),
                 "environment": getattr(settings, "app_env", "local"),
-                "first_attempt": first_attempt,
             },
         )
         worker_started = time.monotonic()
-        _run_task_with_retries(task_id, max_attempts=settings.max_task_retries, first_attempt=first_attempt)
+        _run_task_with_retries(task_id, max_attempts=settings.max_task_retries,
+                               trace_context=updated_trace_context)
         get_trace_buffer().record(Span(
             name="worker.process_task",
             trace_id=trace_id,
@@ -140,9 +134,43 @@ def lock_owner() -> str:
     return f"{get_settings().worker_service_id}:{_LOCK_OWNER_SUFFIX}"
 
 
+def _claim_task(task_id: uuid.UUID, trace_context: dict, first_attempt: int) -> int | None:
+    """Under the task lock: merge the trace context into freshly read metadata and clear the recovery flag.
+
+    Returns the first attempt number (``reliability.attempt + 1`` for a recovered task), or None when
+    the task is no longer ``queued``. The row is read FOR UPDATE (PostgreSQL; SQLite ignores it).
+    """
+    session: Session = get_session_factory()()
+    try:
+        task = session.execute(
+            select(models.Task).where(models.Task.id == task_id).with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if task is None or task.status != "queued":
+            return None
+        metadata = {**(task.metadata_ or {}), "trace_context": trace_context}
+        reliability = dict(metadata.get("reliability") or {})
+        if reliability.pop("recovery_pending", False):
+            first_attempt = int(reliability.get("attempt") or 0) + 1
+            metadata["reliability"] = reliability
+        task.metadata_ = metadata
+        session.add(task)
+        session.commit()
+        return first_attempt
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
 def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, backoff_seconds: float = 1.0,
-                           first_attempt: int = 1):
-    """Run attempts ``first_attempt … first_attempt + max_attempts - 1`` under the task lock."""
+                           first_attempt: int = 1, trace_context: dict | None = None):
+    """Run attempts ``first_attempt … first_attempt + max_attempts - 1`` under the task lock.
+
+    With ``trace_context`` (a queue message), the task is first claimed under the lock (_claim_task),
+    which also decides the first attempt for a recovered task.
+    """
     settings = get_settings()
     max_attempts = max_attempts or settings.max_task_retries
     worker_id = settings.worker_service_id
@@ -159,6 +187,12 @@ def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, 
     heartbeat = _start_lock_heartbeat(store, lock_key, owner, settings.task_lock_ttl_seconds)
     lost = heartbeat[1] if heartbeat is not None else None
     try:
+        if trace_context is not None:
+            claimed = _claim_task(task_id, trace_context, first_attempt)
+            if claimed is None:
+                logger.info("task no longer queued; skipping", extra={"task_id": str(task_id)})
+                return
+            first_attempt = claimed
         last_attempt = first_attempt + max_attempts - 1
         for attempt in range(first_attempt, last_attempt + 1):
             if lost is not None and lost.is_set():

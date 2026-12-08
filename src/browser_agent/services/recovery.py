@@ -105,6 +105,20 @@ def _publish_or_flag(session: Session, task: models.Task, publish) -> bool:
         return False
 
 
+def _lock_task_row(session: Session, task_id) -> models.Task | None:
+    """Re-read the task FOR UPDATE, holding its row lock until this transaction ends.
+
+    A dying run fences its final write with ``owns_run(..., for_update=True)``; taking the same row
+    lock here serialises the two writers, so whichever commits second sees the other's change (and
+    the status re-check below then skips the task). The guarantee holds on PostgreSQL; SQLite ignores
+    FOR UPDATE (tests only).
+    """
+    return session.execute(
+        select(models.Task).where(models.Task.id == task_id).with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+
+
 def _recover_executing(session, task, publish, settings, store, now, actor, result) -> None:
     lock_key = f"task:{task.id}"
     if not store.acquire_lock(lock_key, REAPER_OWNER, TASK_LOCK_SECONDS):
@@ -112,9 +126,11 @@ def _recover_executing(session, task, publish, settings, store, now, actor, resu
     requeued = False
     dlq_payload = None
     try:
-        session.refresh(task)
-        if task.status != "executing":
+        locked = _lock_task_row(session, task.id)
+        if locked is None or locked.status != "executing":
+            session.rollback()
             return
+        task = locked
         reliability = _reliability(task)
         recovered = int(reliability.get("recovered_count") or 0)
         lost_run_id = reliability.pop("run_id", None)
@@ -162,9 +178,11 @@ def _republish_queued(session, task, publish, store, now, result) -> None:
         return  # a worker is starting it
     stamped = False
     try:
-        session.refresh(task)
-        if task.status != "queued":
+        locked = _lock_task_row(session, task.id)
+        if locked is None or locked.status != "queued":
+            session.rollback()
             return
+        task = locked
         reliability = _reliability(task)
         reliability["last_republished_at"] = now.isoformat()
         reliability.pop("publish_failed", None)
