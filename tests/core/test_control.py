@@ -107,3 +107,42 @@ async def test_frames_published_after_actions_and_sink_errors_ignored(make_sessi
     await gs.goto(site.allowed + "/index.html")
     await gs.click("#go")
     assert len(s.frames) == 2 and s.frames[0][0] == b"\xff\xd8\xff" and s.frames[0][1]["paused"] is False
+
+
+class RecordingFrameSink:
+    def __init__(self):
+        self.items = []
+
+    async def publish(self, session_id, jpeg, meta):
+        self.items.append((jpeg, meta))
+
+
+async def test_paused_session_publishes_frames_periodically(make_session, site):
+    import asyncio
+
+    frames, channel = RecordingFrameSink(), InProcessControlChannel()
+    gs = await make_session(control=channel, frame_sink=frames, paused_frame_interval_seconds=0.2)
+    await gs.goto(site.allowed + "/index.html")
+    before = len(frames.items)
+    await channel.send(gs.session_id, ControlCommand("pause"))
+    task = asyncio.ensure_future(gs.checkpoint())
+    await asyncio.sleep(1.0)
+    await channel.send(gs.session_id, ControlCommand("resume"))
+    await task
+    paused = [m for _, m in frames.items[before:] if m["paused"]]
+    assert 2 <= len(paused) <= 6
+
+
+async def test_paused_frame_interval_zero_disables_periodic_frames(make_session, site):
+    import asyncio
+
+    frames, channel = RecordingFrameSink(), InProcessControlChannel()
+    gs = await make_session(control=channel, frame_sink=frames, paused_frame_interval_seconds=0)
+    await gs.goto(site.allowed + "/index.html")
+    before = len(frames.items)
+    await channel.send(gs.session_id, ControlCommand("pause"))
+    task = asyncio.ensure_future(gs.checkpoint())
+    await asyncio.sleep(0.6)
+    await channel.send(gs.session_id, ControlCommand("resume"))
+    await task
+    assert [m for _, m in frames.items[before:] if m["paused"]] == []

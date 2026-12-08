@@ -166,3 +166,11 @@ async def test_redirect_location_parser_differentials_cannot_leave_the_allowlist
 def test_navigation_allowed_rejects_malformed_urls():
     for url in ["http://[bad/x", "http://a b.com/", "http://localhost:99999/"]:
         assert navigation_allowed(url, ["*"]) is False
+
+
+@pytest.mark.all_engines
+async def test_page_on_loopback_can_fetch_from_its_own_origin(make_session, site):  # plan Review Focus 1
+    gs = await make_session()
+    await gs.goto(site.allowed + "/same_origin_fetch.html")
+    await gs.wait_for("#fetched")
+    assert (await gs.extract_text("#fetched")).value == "ok"

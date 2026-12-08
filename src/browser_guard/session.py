@@ -99,6 +99,8 @@ class SessionConfig:
     control: ControlChannel | None = None
     frame_sink: FrameSink | None = None
     pause_timeout_seconds: float = 300.0
+    # While paused, publish a live frame at most once per interval (0 disables the periodic frame).
+    paused_frame_interval_seconds: float = 1.0
     resolver: LocatorResolver | None = None
     on_heal: Literal["allow", "require_approval", "deny"] = "allow"
     vault: SessionVault | None = None
@@ -628,6 +630,8 @@ class GovernedSession:
         queue = list(await channel.receive(self.session_id, 0))
         paused = False
         paused_at = 0.0
+        last_frame = 0.0
+        interval = self.config.paused_frame_interval_seconds
         while True:
             while queue:
                 command = queue.pop(0)
@@ -636,6 +640,7 @@ class GovernedSession:
                 elif command.type == "pause":
                     if not paused:
                         paused, paused_at = True, time.monotonic()
+                        last_frame = paused_at
                         await self._emit(
                             "control.paused",
                             {"operator": command.operator, "reason": command.payload.get("reason", "")},
@@ -651,12 +656,19 @@ class GovernedSession:
                 elif command.type == "human_action" and paused:
                     await self._human_action(command)
                     await self._publish_frame(paused=True, request_id=None)
+                    last_frame = time.monotonic()
             if not paused:
                 return
             remaining = self.config.pause_timeout_seconds - (time.monotonic() - paused_at)
             if remaining <= 0:
                 await self._abort("pause_timeout", None)
-            queue = list(await channel.receive(self.session_id, min(0.3, remaining)))
+            wait = min(0.3, remaining)
+            if interval > 0:
+                wait = min(wait, max(interval - (time.monotonic() - last_frame), 0.0))
+            queue = list(await channel.receive(self.session_id, wait))
+            if not queue and interval > 0 and time.monotonic() - last_frame >= interval:
+                await self._publish_frame(paused=True, request_id=None)
+                last_frame = time.monotonic()
 
     async def _abort(self, reason: str, operator: str | None) -> None:
         self._terminal = SessionAborted(f"session aborted: {reason}", reason=reason)

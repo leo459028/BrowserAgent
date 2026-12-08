@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Same origin fetch</title>
+<script src="/same_origin.js"></script>
+</head>
+<body>
+  <h1>Same origin fetch</h1>
+  <div id="status">pending</div>
+  <script>
+    fetch('/index.html')
+      .then(r => r.ok ? r.text() : Promise.reject(new Error('status ' + r.status)))
+      .then(text => {
+        if (window.sameOriginScriptLoaded === true && text.includes('Governed Index')) {
+          const el = document.createElement('p');
+          el.id = 'fetched';
+          el.textContent = 'ok';
+          document.body.appendChild(el);
+        } else {
+          document.getElementById('status').textContent = 'script not loaded';
+        }
+      })
+      .catch(err => { document.getElementById('status').textContent = 'error: ' + err; console.error(err); });
+  </script>
+</body>
+</html>
