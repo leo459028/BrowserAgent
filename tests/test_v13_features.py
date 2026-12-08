@@ -281,11 +281,22 @@ def test_v13_api_endpoints():
     assert queues_resp.json()["multi_priority_enabled"] is True
     assert "agent.tasks.high" in queues_resp.json()["topics"]["high"]
 
-    # 測試 Live Frame 端點
-    task_id = str(uuid.uuid4())
-    frame_resp = client.get(f"/v1/tasks/{task_id}/live-frame", headers=headers)
+    # 測試 Live Frame 端點 (v1.5.1: tenant-checked; another tenant's or an unknown task is 404)
+    from browser_agent import api as api_module
+    from browser_agent import models
+
+    task = models.Task(id=uuid.uuid4(), tenant_id=actor.tenant_id, title="t", instructions="i",
+                       risk_level="low", status="executing")
+
+    class OneTaskSession:
+        def get(self, entity, eid):
+            return task if entity is models.Task and eid == task.id else None
+
+    app.dependency_overrides[api_module.get_session] = lambda: OneTaskSession()
+    frame_resp = client.get(f"/v1/tasks/{task.id}/live-frame", headers=headers)
     assert frame_resp.status_code == 200
     assert frame_resp.json()["frame_available"] is False
+    assert client.get(f"/v1/tasks/{uuid.uuid4()}/live-frame", headers=headers).status_code == 404
 
 
 # --- 7. Helm Chart 檔案結構與 YAML 語法校驗 ---

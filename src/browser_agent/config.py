@@ -52,6 +52,9 @@ class Settings(BaseSettings):
 
     # V1.3 即時廣播與自癒引擎
     live_broadcast_enabled: bool = True
+    # v1.5.1 live-stream WebSocket tickets (execution/tickets.py)
+    live_stream_ticket_ttl_seconds: int = 30
+    live_stream_allowed_origins: str = ""  # comma list; empty = the request's own Host
     self_healing_enabled: bool = True
     self_healing_threshold: float = 0.65
 

@@ -4,7 +4,7 @@ import uuid
 
 import browser_agent.api as api
 from browser_agent import models
-from browser_agent.auth import ActorContext
+from browser_agent.auth import LOCAL_DEV_TENANT_ID, ActorContext, create_access_token, local_dev_actor_for_role
 from browser_agent.execution.control import ControlCommand, MemoryControlChannel
 from browser_agent.execution.live import MemoryLiveHub
 from tests.platform.runner_helpers import default_settings, goto, load, run, use_plan
@@ -31,6 +31,7 @@ def test_live_stream_unsubscribes_when_the_viewer_disconnects(monkeypatch):
     import socket
     import threading
 
+    import httpx
     import uvicorn
     import websockets
 
@@ -39,17 +40,32 @@ def test_live_stream_unsubscribes_when_the_viewer_disconnects(monkeypatch):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(api.create_app(), host="127.0.0.1", port=port, log_level="warning"))
+    task = models.Task(id=uuid.uuid4(), tenant_id=LOCAL_DEV_TENANT_ID, title="t", instructions="i",
+                       risk_level="low", status="executing")
+
+    class OneTaskSession:
+        def get(self, entity, eid):
+            return task if entity is models.Task and eid == task.id else None
+
+        def close(self):
+            pass
+
+    app = api.create_app()
+    app.dependency_overrides[api.get_session] = lambda: OneTaskSession()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     try:
         deadline = time.monotonic() + 10
         while not server.started and time.monotonic() < deadline:
             time.sleep(0.05)
-        task_id = str(uuid.uuid4())
+        task_id = str(task.id)
+        token = create_access_token(local_dev_actor_for_role("operator"))
+        ticket = httpx.post(f"http://127.0.0.1:{port}/v1/tasks/{task_id}/live-stream/ticket",
+                            headers={"Authorization": f"Bearer {token}"}).json()["ticket"]
 
         async def viewer():
-            async with websockets.connect(f"ws://127.0.0.1:{port}/v1/tasks/{task_id}/live-stream"):
+            async with websockets.connect(f"ws://127.0.0.1:{port}/v1/tasks/{task_id}/live-stream?ticket={ticket}"):
                 for _ in range(100):
                     if task_id in hub._subscribers:
                         break

@@ -1010,7 +1010,7 @@
 
       const isExecuting = task.status === "executing";
       if (isExecuting) {
-        startLiveStream(task.id);
+        startLiveStream(task.id);  // async: fetches a ticket, then opens the socket
       } else {
         stopLiveStream();
         const pill = $("live-status-pill");
@@ -1824,6 +1824,7 @@
     $("trace-lookup-btn").addEventListener("click", lookupTrace);
     // --- V1.3 Live Screen Telemetry & WebSocket 直播 ---
     let currentLiveSocket = null;
+    let liveStreamGeneration = 0;
 
     // Takeover buttons follow the worker's state: each live frame carries `paused`.
     function applyTakeoverState(paused) {
@@ -1838,24 +1839,53 @@
       if ($("btn-send-keys")) $("btn-send-keys").disabled = !paused;
     }
 
-    function startLiveStream(taskId) {
+    function showLiveNotAuthorised() {
+      const statusPill = $("live-status-pill");
+      if (statusPill) {
+        statusPill.className = "status failed";
+        statusPill.textContent = "Live stream not authorised";
+      }
+    }
+
+    // The socket needs a single-use ticket (v1.5.1): fetch one before every open.
+    async function startLiveStream(taskId) {
       stopLiveStream();
+      const generation = liveStreamGeneration;
       const imgEl = $("live-screen-img");
       const placeholder = $("live-screen-placeholder");
       const statusPill = $("live-status-pill");
       const abortBtn = $("btn-abort-task");
 
       if (abortBtn) abortBtn.disabled = false;
+
+      let ticket;
+      try {
+        const res = await getJson(`/v1/tasks/${taskId}/live-stream/ticket`, {method: "POST"}, "operator");
+        ticket = res.ticket;
+      } catch (e) {
+        if (generation === liveStreamGeneration) showLiveNotAuthorised();
+        return;
+      }
+      if (generation !== liveStreamGeneration) return;  // a newer start or a stop happened meanwhile
+
       if (statusPill) {
         statusPill.className = "status pass";
         statusPill.textContent = "● LIVE STREAMING";
       }
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${protocol}//${window.location.host}/v1/tasks/${taskId}/live-stream`;
+      const wsUrl = `${protocol}//${window.location.host}/v1/tasks/${taskId}/live-stream?ticket=${encodeURIComponent(ticket)}`;
 
       try {
-        currentLiveSocket = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        currentLiveSocket = socket;
+        let refused = false;
+        socket.onclose = (event) => {
+          if (event.code === 4401) {
+            refused = true;
+            if (currentLiveSocket === socket) showLiveNotAuthorised();
+          }
+        };
         currentLiveSocket.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data);
@@ -1908,8 +1938,8 @@
         if ($("remote-key-input")) $("remote-key-input").disabled = false;
         if ($("btn-send-keys")) $("btn-send-keys").disabled = false;
 
-        currentLiveSocket.onerror = () => {
-          pollLiveFrame(taskId);
+        socket.onerror = () => {
+          if (!refused) pollLiveFrame(taskId);  // a 4401 refusal is not a network fault: no fallback
         };
       } catch (e) {
         pollLiveFrame(taskId);
@@ -1917,6 +1947,7 @@
     }
 
     function stopLiveStream() {
+      liveStreamGeneration += 1;
       if (currentLiveSocket) {
         try { currentLiveSocket.close(); } catch (e) {}
         currentLiveSocket = null;
