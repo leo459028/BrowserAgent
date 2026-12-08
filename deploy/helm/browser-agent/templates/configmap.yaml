@@ -20,6 +20,7 @@ data:
   QUEUE_DEFAULT_TOPIC: {{ .Values.config.queueDefaultTopic | quote }}
   QUEUE_BATCH_TOPIC: {{ .Values.config.queueBatchTopic | quote }}
   WORKER_POOL: {{ .Values.config.workerPool | quote }}
+  WORKER_MAX_POLL_INTERVAL_SECONDS: {{ .Values.config.workerMaxPollIntervalSeconds | quote }}
   SELF_HEALING_ENABLED: {{ .Values.config.selfHealingEnabled | quote }}
   SELF_HEALING_THRESHOLD: {{ .Values.config.selfHealingThreshold | quote }}
   LIVE_BROADCAST_ENABLED: {{ .Values.config.liveBroadcastEnabled | quote }}

@@ -24,7 +24,7 @@ from .llm import HeuristicPlanner
 from .metrics import TASK_DURATION, TASK_EXECUTED
 from .planner import build_planner_metadata
 from .services.artifacts import build_artifact_store
-from .services.tasks import add_step, set_task_status, set_task_status_with_audit
+from .services.tasks import add_step, mark_task_failed, set_task_status, set_task_status_with_audit
 from .skillhub import SkillHub
 
 _ENGINES = ("chromium", "firefox", "webkit")
@@ -184,7 +184,41 @@ class TaskRunner:
 
     def _finish(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
                 started: float) -> dict:
+        if outcome.status == "aborted":
+            return self._aborted(task, outcome)
+        if outcome.status == "failed":
+            return self._failed(task, outcome.error or {"type": "TaskFailed", "message": "task failed",
+                                                        "step_no": None}, started)
         return self._complete(task, outcome, sink, config, started)
+
+    def _aborted(self, task: models.Task, outcome: RunOutcome) -> dict:
+        task.completed_at = datetime.now(timezone.utc)
+        set_task_status(self.session, task, "aborted")
+        task.metadata_ = {**(task.metadata_ or {}), "aborted": True, "abort_reason": outcome.abort_reason}
+        self.session.add(task)
+        write_audit(self.session, task.tenant_id, self.worker_actor, "task.aborted", "task", str(task.id),
+                    {"reason": outcome.abort_reason, "attempt": self.attempt, "correlation_id": task.correlation_id})
+        self.session.commit()
+        return task.metadata_
+
+    def _failed(self, task: models.Task, error: dict, started: float) -> dict:
+        """A deterministic failure: terminal, no retry, no DLQ."""
+        checks = [{"check": "execution_completed", "passed": False, "error_type": error.get("type"),
+                   "step_no": error.get("step_no")}]
+        self.session.add(models.Evaluation(task_id=task.id, evaluator_ver="1.0.0", score=0, verdict="fail",
+                                           checks=checks))
+        write_audit(self.session, task.tenant_id, self.worker_actor, "task.evaluated", "task", str(task.id),
+                    {"score": 0, "verdict": "fail", "correlation_id": task.correlation_id})
+        task.metadata_ = {**(task.metadata_ or {}),
+                          "evaluation": {"score": 0, "verdict": "fail", "checks": checks}}
+        mark_task_failed(self.session, task, _step_failure(error), actor=self.worker_actor,
+                         duration_seconds=time.monotonic() - started)
+        task.metadata_ = {**(task.metadata_ or {}),
+                          "error": {"type": error.get("type"), "message": error.get("message"),
+                                    "step_no": error.get("step_no")}}
+        self.session.add(task)
+        self.session.commit()
+        return task.metadata_
 
     def _complete(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
                   started: float) -> dict:
@@ -243,6 +277,14 @@ class TaskRunner:
         TASK_EXECUTED.inc()
         TASK_DURATION.observe(time.monotonic() - started)
         return task.metadata_
+
+
+def _step_failure(error: dict) -> Exception:
+    """An exception whose class name is the recorded error type, for mark_task_failed."""
+    name = str(error.get("type") or "TaskFailed")
+    if not name.isidentifier():
+        name = "TaskFailed"
+    return type(name, (Exception,), {})(str(error.get("message") or name))
 
 
 def _artifact_media_type(artifact_type: str) -> str:

@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     task_create_rate_limit_per_minute: int = 60
     idempotency_ttl_seconds: int = 86400
     task_lock_ttl_seconds: int = 300
+    worker_max_poll_interval_seconds: int = 1800
     max_task_retries: int = 2
     task_timeout_seconds: int = 120
     browser_headless: bool = True

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -34,7 +35,11 @@ def main():
     else:
         topics = ["agent.tasks.queued"]
 
-    consumer = bus.consumer(f"browser-agent-worker-{pool_type}", topics)
+    consumer = bus.consumer(
+        f"browser-agent-worker-{pool_type}",
+        topics,
+        max_poll_interval_ms=int(settings.worker_max_poll_interval_seconds) * 1000,
+    )
 
 
     while True:
@@ -122,10 +127,11 @@ def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, 
 
     started = time.monotonic()
     last_error = None
+    heartbeat = _start_lock_heartbeat(store, lock_key, worker_id, settings.task_lock_ttl_seconds)
     try:
         for attempt in range(1, max_attempts + 1):
             try:
-                run_task(task_id, mark_failed_on_error=False)
+                run_task(task_id, mark_failed_on_error=False, attempt=attempt)
                 return
             except Exception as exc:
                 last_error = exc
@@ -148,7 +154,29 @@ def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, 
         TASK_DLQ.inc()
         raise final_error
     finally:
+        if heartbeat is not None:
+            heartbeat.set()
         store.release_lock(lock_key, worker_id)
+
+
+def _start_lock_heartbeat(store, lock_key: str, owner: str, ttl_seconds: int) -> threading.Event | None:
+    """Renew the task lock every ttl/3 seconds (at least 1) until the returned event is set."""
+    extend = getattr(store, "extend_lock", None)
+    if extend is None:
+        return None
+    stop = threading.Event()
+    interval = max(ttl_seconds / 3, 1)
+
+    def beat() -> None:
+        while not stop.wait(interval):
+            try:
+                if not extend(lock_key, owner, ttl_seconds):
+                    logger.warning("task lock lost", extra={"lock_key": lock_key, "worker_id": owner})
+            except Exception as exc:
+                logger.warning("task lock renewal failed", extra={"lock_key": lock_key, "error": str(exc)})
+
+    threading.Thread(target=beat, name=f"lock-heartbeat-{lock_key}", daemon=True).start()
+    return stop
 
 
 def _dlq_payload(settings, task_id: uuid.UUID, worker_id: str, attempts: int, exc: Exception) -> dict:

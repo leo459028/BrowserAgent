@@ -122,16 +122,20 @@ class SqlAlchemyEventSink:
         bound = self.tracker.step_for(request_id)
         step_no = bound[0] if bound else None
 
-        if event.type == "artifact.written":
-            self._artifact_written(event, payload)
-        else:
-            audit_payload = {**payload, "seq": event.seq, "session_id": event.session_id, "attempt": self.attempt,
-                             "correlation_id": self.correlation_id}
-            if step_no is not None:
-                audit_payload["step_no"] = step_no
-            self._audit(f"guard.{event.type}", audit_payload)
-            self._apply(event, payload, request_id, bound)
-        self._session.commit()
+        try:
+            if event.type == "artifact.written":
+                self._artifact_written(event, payload)
+            else:
+                audit_payload = {**payload, "seq": event.seq, "session_id": event.session_id,
+                                 "attempt": self.attempt, "correlation_id": self.correlation_id}
+                if step_no is not None:
+                    audit_payload["step_no"] = step_no
+                self._audit(f"guard.{event.type}", audit_payload)
+                self._apply(event, payload, request_id, bound)
+            self._session.commit()
+        except Exception:
+            self._session.rollback()
+            raise
 
     def _apply(self, event: SessionEvent, payload: dict, request_id: str | None, bound: tuple[int, str] | None) -> None:
         kind = event.type

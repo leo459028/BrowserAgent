@@ -65,8 +65,9 @@ def test_revoked_use_session_never_starts_a_browser(db, seed_task, site, monkeyp
         raise AssertionError("a browser was started")
 
     monkeypatch.setattr(LocalBrowserProvider, "acquire", no_browser)
-    with pytest.raises(VaultError):
-        run(db, task_id, site)
+    run(db, task_id, site)  # a vault failure is terminal (Task 6): the task fails, the run does not raise
+    task, _ = load(db, task_id)
+    assert task.status == "failed" and task.metadata_["error"]["type"] == VaultError.__name__
 
 
 def test_self_healing_uses_the_configured_threshold(db, seed_task, site, monkeypatch):

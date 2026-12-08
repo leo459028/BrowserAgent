@@ -45,6 +45,15 @@ class MemoryReliabilityStore:
             self._locks[key] = (owner, now + ttl_seconds)
             return True
 
+    def extend_lock(self, key: str, owner: str, ttl_seconds: int) -> bool:
+        """Push the lock's expiry out; False when the lock is not held by owner."""
+        with self._lock:
+            current = self._locks.get(key)
+            if not current or current[0] != owner:
+                return False
+            self._locks[key] = (owner, time.monotonic() + ttl_seconds)
+            return True
+
     def release_lock(self, key: str, owner: str) -> bool:
         with self._lock:
             current = self._locks.get(key)
@@ -83,6 +92,15 @@ class RedisReliabilityStore:
 
     def acquire_lock(self, key: str, owner: str, ttl_seconds: int) -> bool:
         return bool(self.client.set(f"lock:{key}", owner, nx=True, ex=ttl_seconds))
+
+    _EXTEND_SCRIPT = (
+        "if redis.call('get', KEYS[1]) == ARGV[1] then "
+        "return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
+    )
+
+    def extend_lock(self, key: str, owner: str, ttl_seconds: int) -> bool:
+        """Push the lock's expiry out; False when the lock is not held by owner."""
+        return bool(self.client.eval(self._EXTEND_SCRIPT, 1, f"lock:{key}", owner, int(ttl_seconds)))
 
     def release_lock(self, key: str, owner: str) -> bool:
         redis_key = f"lock:{key}"

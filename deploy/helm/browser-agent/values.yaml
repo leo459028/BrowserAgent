@@ -49,6 +49,7 @@ config:
   queueDefaultTopic: "agent.tasks.queued"
   queueBatchTopic: "agent.tasks.batch"
   workerPool: "default"
+  workerMaxPollIntervalSeconds: 1800
   selfHealingEnabled: true
   selfHealingThreshold: 0.65
   liveBroadcastEnabled: true
