@@ -107,7 +107,7 @@ Stored in `tasks.metadata_`:
 - `browser_result`: Final navigation URL, page title, and observation summaries.
 - `evaluation`: Verdict score, evaluation rule results, and safety compliance checks.
 - `reliability`: Idempotency token, `attempt` (the attempt number of the latest run, set when execution starts), and DLQ state (`reliability.dlq`).
-- `error`: Set when the task fails: `{"type", "message", "step_no"}` (e.g., `ActionFailed`, `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`).
+- `error`: Set when the task fails: `{"type", "message", "step_no"}` `type` is the class name of the underlying error: the Playwright error for a failed action (e.g., `TimeoutError` for a selector that never appears, `Error` for a strict-mode violation), otherwise `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`.
 - `dlp`: Written on completion: `{"enabled": bool, "mask": "context_init_script", "mask_selectors_count": int, "redact_tokens": bool}`.
 - `remote_takeover`: `{"intervened": true, "interventions": [{"operator", "duration_seconds", "resumed_at"}], "human_actions": int}` when an operator paused or acted.
 - `self_healing`: `{"healed_count": int, "details": [...]}` when a selector was healed.

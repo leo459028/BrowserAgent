@@ -66,7 +66,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `TASK_LOCK_TTL_SECONDS` | `300` | Distributed lock lease duration for executing workers; a heartbeat thread renews it while a task runs. |
 | `MAX_TASK_RETRIES` | `2` | Attempts for infrastructure errors before routing a task to the DLQ. Deterministic step failures are never retried. |
 | `WORKER_MAX_POLL_INTERVAL_SECONDS` | `1800` | Kafka consumer `max_poll_interval_ms` (in seconds) so a long task, including a paused takeover, does not trigger a consumer-group rebalance. |
-| `TASK_TIMEOUT_SECONDS` | `120` | Execution timeout per task in seconds. |
+| `TASK_TIMEOUT_SECONDS` | `120` | Per-action timeout in seconds (`SessionConfig.action_timeout_seconds`). With self-healing on, a missing target is probed for at most 3 s before the resolver runs. |
 | `BROWSER_HEADLESS` | `true` | Launches Playwright in headless mode. |
 | `WORKER_SERVICE_ID` | `worker-local` | Worker identity recorded in execution audit logs. |
 | `WORKER_RECORD_VIDEO_DEFAULT` | `true` | Automatically records WebM full-session video for every task run. |

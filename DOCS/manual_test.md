@@ -104,7 +104,7 @@ Upon loading the page, the top navigation bar displays:
    $plan = @(
        @{action="goto"; url="https://example.com"},
        @{action="wait"; ms=8000},
-       @{action="extract_text"; target="h1"},
+       @{action="extract_text"; target='p[lang="en"]'},
        @{action="screenshot"},
        @{action="wait"; ms=8000}
    )
@@ -134,7 +134,7 @@ Upon loading the page, the top navigation bar displays:
 
 ### Step 5: Visual Step Replay of the first task
 1. Select the Step 2 task and open **Visual Step Replay & Replay Timeline (可視化步驟回放與時間軸)**.
-2. Expected: five step tabs; durations differ per step (the waits about 8000 ms, the others much shorter); the screenshot appears **only on step 4** (`screenshot`); step 3 shows the extracted `h1` text in its output; the `Full WebM Video Recording (Playwright)` player plays the run.
+2. Expected: five step tabs; durations differ per step (the waits about 8000 ms, the others much shorter); the screenshot appears **only on step 4** (`screenshot`); step 3 shows the extracted English paragraph (example.com has no `h1` and several `p`, so the plan targets `p[lang="en"]`) in its output; the `Full WebM Video Recording (Playwright)` player plays the run.
 3. Copy the trace id shown as `Trace: ...`, paste it into **Trace Inspector** (`Enter Trace ID...`) and press **Lookup**: one `browser.step:<action>` span per step.
 
 ### Step 6: Failed step, no retry, no DLQ
@@ -143,7 +143,7 @@ Upon loading the page, the top navigation bar displays:
    $bad = @(@{action="goto"; url="https://example.com"}, @{action="click"; target="#does-not-exist"}, @{action="screenshot"})
    $t3 = New-PlanTask "Missing selector" $bad
    ```
-2. The click waits up to the action timeout (`TASK_TIMEOUT_SECONDS`, default 120 s; self-healing is tried first), then the task ends `failed`. Step 2 is `failed` with its error, step 3 stays `created`; `metadata.error` = `{type: "ActionFailed", message, step_no: 2}`.
+2. With self-healing on (`SELF_HEALING_ENABLED=true`, the default) the target is probed for 3 s, the resolver finds no replacement, and the task ends `failed` within a few seconds. Step 2 is `failed` with its error, step 3 stays `created`; `metadata.error` = `{type: "TimeoutError", message: "TimeoutError: Locator.wait_for: Timeout 3000ms exceeded. ...", step_no: 2}` (`type` is the class name of the underlying error). With self-healing off the click waits the full action timeout (`TASK_TIMEOUT_SECONDS`).
 3. `Invoke-RestMethod "$base/v1/dlq/tasks" -Headers (Get-RoleHeaders "operator")` does **not** list it.
 4. `docker compose logs worker | Select-String $t3.task_id` shows one attempt only.
 
@@ -172,7 +172,7 @@ No task is created.
 5. Run a third task with `use_session="manual-demo"` and approve it: it ends `failed` with `metadata.error.type` `VaultError` and no browser step runs.
 
 ### Step 9: Regression pass
-- **Scheduled Tasks (Cron Engine)**: **Create Schedule** (e.g., `*/5 * * * *` with the default template), **Run Now** creates a task, **Pause** / **Resume** toggles `is_active`, **Evaluate Due** runs.
+- **Scheduled Tasks (Cron Engine)**: **Create Schedule** (e.g., `*/5 * * * *` with the default template), **Run Now** creates a task, **Evaluate Due** runs. Known issue (pre-existing, also on v1.4.2): the schedule **Pause** / **Resume** button sends the request as `operator`, while `PATCH /v1/scheduled-tasks/{id}` requires `creator` or `admin`, so it returns `403 insufficient role`; toggle `is_active` through the API as `creator` or `admin` instead.
 - **Production Alerting Center**: **Refresh**, **Test Dispatch** reports the dispatch result.
 - **Trace Inspector**: as in Step 5.
 - **Reliability / DLQ**: **Refresh DLQ**; replay and quarantine work for an infrastructure-failed task (if any).
@@ -291,7 +291,7 @@ $planBody = @{
         domains = @("example.com")
         plan = @(
             @{ action = "goto"; url = "https://example.com" },
-            @{ action = "extract_text"; target = "h1" },
+            @{ action = "extract_text"; target = 'p[lang="en"]' },
             @{ action = "screenshot" }
         )
     }

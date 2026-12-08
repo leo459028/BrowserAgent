@@ -192,7 +192,7 @@ docker compose restart zookeeper kafka api worker
 
 ### Reading a Failed Task (no retry, no DLQ)
 A task that ends `failed` without a DLQ entry failed deterministically on its first attempt:
-1. `GET /v1/tasks/{id}`: `metadata.error` = `{"type", "message", "step_no"}` (e.g., `ActionFailed` for a selector that does not exist, `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`) and `metadata.evaluation` with score 0.
+1. `GET /v1/tasks/{id}`: `metadata.error` = `{"type", "message", "step_no"}` (e.g., `TimeoutError` for a selector that does not exist (the Playwright class name of the failed action), `NavigationBlocked`, `PolicyDenied`, `VaultError`, `PlanValidationError`) and `metadata.evaluation` with score 0.
 2. **Visual Step Replay**: the failing step is marked failed with its `error_message`; steps after it stay `created`. The `html` artifact holds the page at the failure.
 3. **Audit Timeline**: `guard.action.failed` (or `guard.navigation.blocked` / `guard.action.decided` with `verdict: deny`) carries the redacted error and `step_no`.
 4. Fix the plan or the page and submit a new task; replaying from the DLQ does not apply.
@@ -201,6 +201,9 @@ A task that ends `failed` without a DLQ entry failed deterministically on its fi
 A worker that dies mid-task (OOM kill, node loss) leaves the task in `executing`; nothing re-queues it in v1.5.0 (known limit).
 1. Confirm no worker holds it: the task lock expires after `TASK_LOCK_TTL_SECONDS` once the heartbeat stops; check worker logs for the task id.
 2. Submit a new task with the same payload (or replay it from the DLQ if it was published there). A retry or replay runs the plan again **from step 1**, so plans must be safe to repeat.
+
+### Task Stuck in `queued` After Approval
+Known race (pre-existing): `POST /v1/tasks/{id}/approve` publishes the Kafka message before its database transaction commits. A worker that consumes the message first still reads `pending_approval`, skips the task and commits the offset, so the task stays `queued` with no message left. Observed once during the v1.5.0 walkthrough. Symptom: `queued` for minutes while consumer lag (`kafka-consumer-groups --describe --all-groups`) is `0`. Remedy: create the task again (nothing re-publishes an approved task today).
 
 ### Redis Down: Control Routes Return `503`
 With `RELIABILITY_STORE=redis`, Pause, Resume, Interact, Abort and live-frame return `503 control channel unavailable` and the live-stream WebSocket closes with code `1011` while Redis is unreachable. A running task's control check also fails (`ControlUnavailable`); that is an infrastructure error, so the attempt is retried up to `MAX_TASK_RETRIES` and then sent to the DLQ (replay it after Redis is back). Restore Redis (`docker compose restart redis`), then retry the command. Commands queued in `ba:control:{task_id}` expire after one hour.
