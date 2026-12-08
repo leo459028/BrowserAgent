@@ -1,6 +1,6 @@
-# Operations Center Manual Testing Guide (v1.5.0)
+# Operations Center Manual Testing Guide (v1.5.1)
 
-This manual testing guide provides end-to-end operational instructions for verifying the **BrowserAgent Operations Center** on v1.5.0, where the worker runs every task through the `browser_guard` governed session core.
+This manual testing guide provides end-to-end operational instructions for verifying the **BrowserAgent Operations Center** on v1.5.1: the worker runs every task through the `browser_guard` governed session core (v1.5.0), and v1.5.1 adds stuck-task recovery, run fencing, ticket-authenticated live streaming, action-level approval and the `select` / `wait_for` plan actions.
 
 ---
 
@@ -21,7 +21,7 @@ docker compose exec -T api alembic upgrade head
 Invoke-RestMethod http://127.0.0.1:8000/readyz | ConvertTo-Json -Depth 4
 ```
 
-Expected: `status` `ready`, `checks.allowlist.ready` `true` (`domains_count` 2 with the default `example.com,example.org`), `checks.kms.ready` `true`.
+Expected: `status` `ready`, `checks.allowlist.ready` `true` (`domains_count` 2 with the default `example.com,example.org`, 3 after adding `api` for the v1.5.1 walkthrough), `checks.kms.ready` `true`.
 
 If Kafka or ZooKeeper sessions are stale after a restart:
 ```powershell
@@ -42,8 +42,8 @@ function Get-RoleHeaders($role) {
     $t = Invoke-RestMethod -Method Post -Uri "$base/v1/auth/local-token" -ContentType "application/json" -Body (@{role=$role} | ConvertTo-Json)
     @{ Authorization = "Bearer $($t.access_token)" }
 }
-function New-PlanTask($title, $plan, $extra = @{}) {
-    $metadata = @{ domains = @("example.com"); plan = $plan } + $extra
+function New-PlanTask($title, $plan, $extra = @{}, $domains = @("example.com")) {
+    $metadata = @{ domains = $domains; plan = $plan } + $extra
     $body = @{ title = $title; instructions = "Manual test: $title"; risk_level = "low"; metadata = $metadata } | ConvertTo-Json -Depth 8
     Invoke-RestMethod -Method Post -Uri "$base/v1/tasks" -Headers (Get-RoleHeaders "creator") -ContentType "application/json" -Body $body
 }
@@ -80,10 +80,10 @@ Optionally run the demo on another engine (`--engine firefox`, `--engine webkit`
 ## Navigation Bar & Health Badges Overview
 
 Upon loading the page, the top navigation bar displays:
-- **Title**: `Browser Agent v1.4 Operations Center (維運中心)` (the template title is unchanged in v1.5.0).
+- **Title**: `Browser Agent v1.4 Operations Center (維運中心)` (the template title is unchanged in v1.5.x).
 - **System Alert Badge** (`#system-alert-badge`): `All Systems Normal` or an alerting state from `GET /v1/ops/alerts`.
 - **Vault KMS Badge** (`#vault-kms-badge`): `Vault: KMS (AES-256-GCM)`. This badge is static; the real KMS state is `GET /v1/ops/kms/status` (`active` / `unavailable`) and `/readyz` `checks.kms`.
-- **DLP Badge** (`#dlp-shield-badge`): `DLP: Shielded (n)`.
+- **DLP Badge** (`#dlp-shield-badge`): `DLP: Shielded (n)`, where `n` is `masked_tasks_count` from `GET /v1/ops/dlp/status` (v1.5.1: tasks of your tenant that ran with the DLP mask); the same number appears as `Masked tasks` in **Zero-Trust DLP Security**.
 - **Federation Badge** (`#cluster-fed-badge`): `Federation: Leader (healthy/total)` or `Follower`.
 - **OIDC Badge** (`#oidc-sso-badge`): `OIDC: Ready`, and the **SSO Login with IdP** button.
 - **OTLP Badge** (`#otlp-stream-badge`): `OTLP: Ready` or `OTLP: Streaming (n)`.
@@ -92,7 +92,86 @@ Upon loading the page, the top navigation bar displays:
 
 ---
 
-## v1.5.0 Walkthrough (Platform on the Core)
+## v1.5.1 Walkthrough (Hardening)
+
+These steps cover what v1.5.1 adds. Steps H4 and H5 drive the worker's browser against the API's own `/operations` page (it has a `<select>` and text inputs; example.com has neither), reached inside Compose as `http://api:8000`. Add `api` to the allowlist for them and restart:
+
+```powershell
+# in .env: ALLOWLIST_DOMAINS=example.com,example.org,api
+docker compose up -d api worker
+$opsPage = "http://api:8000/operations"
+```
+
+### Step H1: Recover a task whose worker died
+1. Create a long task and approve it in the UI (**Approve selected**):
+   ```powershell
+   $long = @(@{action="goto"; url="https://example.com"}) + (1..10 | ForEach-Object { @{action="wait"; ms=3000} })
+   $h1 = New-PlanTask "Worker crash recovery" $long
+   ```
+2. When it is `executing` (step 2 or later), kill the worker and start it again:
+   ```powershell
+   docker compose kill worker
+   docker compose up -d worker
+   ```
+3. Select the task: it stays `executing` while its task lock is still valid. In **Reliability / DLQ** press **Recover Stuck Tasks**: the status line shows `Recovered: 0 requeued, 0 dead-lettered, 0 republished` (the lock has not expired yet, so the task is left alone).
+4. Wait. Within `TASK_LOCK_TTL_SECONDS` + `STUCK_TASK_SWEEP_INTERVAL_SECONDS` (300 + 30 s with the defaults) the restarted worker's sweep returns the task to `queued`, then runs it again from step 1. Pressing **Recover Stuck Tasks** after the lock expired does the same at once and shows `Recovered: 1 requeued, ...`.
+5. Expected: the task ends `completed`; `metadata.reliability` shows `attempt` 2, `recovered_count` 1 and `last_recovered_at`, and no longer `recovery_pending`; the steps of the lost run are `failed` with `worker_lost` in the timeline; **Audit Timeline** shows `task.recovered` (`recovered_count` 1, `lost_run_id`, `steps_failed`).
+6. `Invoke-WebRequest "$base/metrics" -Headers (Get-RoleHeaders "operator") | Select-String browser_agent_tasks_recovered_total` shows the counter (in the API process only when the manual button did the recovery; the worker's own sweeps count in the worker process).
+
+### Step H2: Unauthorised live-stream socket
+1. Start a long task as in Step H1 (new task, approve) and select it while `executing`: the live pill shows `● LIVE STREAMING` and frames arrive (the page fetched a ticket first: `POST /v1/tasks/{id}/live-stream/ticket` in the network tab, then the socket URL with `?ticket=`; the ticket appears nowhere in `docker compose logs api`, which shows `ticket=[REDACTED]`).
+2. In the browser console, open the socket without a ticket (replace the id):
+   ```js
+   const ws = new WebSocket(`ws://${location.host}/v1/tasks/<task-id>/live-stream`);
+   ws.onclose = (e) => console.log("closed", e.code);
+   ```
+3. Expected: `closed 4401`, and the page's own live view keeps streaming. **Audit Timeline** of the task shows `task.live_stream_denied` with `reason` `ticket_missing`.
+4. Repeat with `?ticket=abc`: `closed 4401`, reason `ticket_invalid`.
+
+### Step H3: Approve Action, Deny Action, Abort during the wait
+1. Create and approve a task whose step 3 needs approval and carries a secret value:
+   ```powershell
+   $approvalPlan = @(
+       @{action="goto"; url=$opsPage},
+       @{action="wait_for"; target="#action-approval-note"; timeout_ms=10000},
+       @{action="fill"; target="#action-approval-note"; value="approval-code-1234"; secret=$true; require_approval=$true},
+       @{action="screenshot"}
+   )
+   $h3 = New-PlanTask "Action approval" $approvalPlan @{} @("api")
+   ```
+2. Select the task while `executing`. When step 3 is reached the **Action Approval** panel shows `Step 3 is waiting for approval.`, Kind `fill`, Target `#action-approval-note`, Value `[SECRET]` (never the code), URL `http://api:8000/operations`, Reason `plan step requires approval`, a countdown, and **Approve Action** / **Deny Action** turn active.
+3. Type `checked` in `Optional note for the decision...` and press **Approve Action**. Expected: the panel returns to `No action is waiting for approval.`; the task completes; **Visual Step Replay** step 3 shows `Approval: approved by approver@example.com — checked`; the audit shows `task.action_approved` (with `request_id` and the note) and `guard.approval.resolved`; no audit row or step output contains `approval-code-1234`.
+4. Run the same plan again and press **Deny Action**: the task ends `failed` with `metadata.error.type` `ApprovalDenied`, step 3 `failed` with `Approval: denied by ...`, audit `task.action_denied`, no DLQ entry.
+5. Run it a third time and press **Abort** while the panel waits: the task ends `aborted` at once (no need to wait for the approval timeout).
+6. Optional: with `GET /v1/tasks/<id>/action-approval` as `operator` the record is readable, but `POST` as `operator` returns `403`; a second `POST` for the same `request_id` returns `409` and the panel says `This action is no longer waiting.`
+
+### Step H4: `select` + `wait_for` plan with a role target on three engines
+```powershell
+$matrixPlan = @(
+    @{action="goto"; url=$opsPage},
+    @{action="wait_for"; target='role=button[name="Create task"]'; timeout_ms=10000},
+    @{action="select"; target="#browser-engine-select"; value="firefox"},
+    @{action="screenshot"}
+)
+$body = @{ title = "Select and wait_for"; instructions = "v1.5.1 plan actions"; engines = @("chromium","firefox","webkit"); risk_level = "low"; metadata = @{ domains = @("api"); plan = $matrixPlan } } | ConvertTo-Json -Depth 8
+$m = Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/matrix" -Headers (Get-RoleHeaders "creator") -ContentType "application/json" -Body $body
+```
+Approve the three tasks in the UI. Expected: all three end `completed`; in **Cross-Browser Matrix Execution** (**Refresh**) Chromium, Firefox and WebKit are listed; each replay shows four steps with the screenshot on step 4. A plan with `@{action="wait_for"; target="#x"; timeout_ms=0}` or `@{action="select"; target="#x"}` is rejected with `422` (`timeout_ms must be a positive integer`, `select requires value`).
+
+### Step H5: Pause during the last step
+1. Create and approve a task whose last step is long:
+   ```powershell
+   $h5 = New-PlanTask "Last-step pause" @(@{action="goto"; url="https://example.com"}, @{action="wait"; ms=15000})
+   ```
+2. While step 2 runs, press **Pause & Take Over (HITL)**. Expected: when the wait ends the takeover pill shows `PAUSED (HITL)` and frames arrive every second (before v1.5.1 the run ended and the pause was lost). Press **Resume Automation**: the task ends `completed` with `human_intervened` true.
+3. Repeat and press **Abort** during the last step: the task ends `aborted`.
+
+### Step H6: DLP badge and masked tasks
+**Zero-Trust DLP Security** shows `Masked tasks` with a number, and the top badge reads `DLP: Shielded (<same number>)`. `GET /v1/ops/dlp/status` returns `masked_tasks_count` and no longer `masked_elements_count` or `redacted_strings_count`.
+
+---
+
+## Regression Walkthrough (v1.5.0 features)
 
 ### Step 1: `/operations` loads cleanly
 1. Open `http://127.0.0.1:8000/operations` with the browser developer tools open.
@@ -182,7 +261,7 @@ No task is created.
 - Existing scenarios: `Normal planner task`, `Fallback planner task`, `SkillHub resolved task`, `SkillHub missing task` run as before; `Blocked-domain task` ends `blocked` (`domain not allowlisted`).
 
 ### Step 10: Smoke script
-Run the PowerShell script at the end of this guide; it must print `v1.5.0 Verification Completed Successfully!`.
+Run the PowerShell script at the end of this guide; it must print `v1.5.1 Verification Completed Successfully!`.
 
 ---
 
@@ -221,11 +300,27 @@ Run the PowerShell script at the end of this guide; it must print `v1.5.0 Verifi
 ### Q10: A session I saved before upgrading shows `invalid`. Why?
 **Answer:** v1.5.0 KMS providers fail closed. Sessions written under the old Vault/AWS fallback keys, a local key that was not exactly 32 bytes, or unencrypted no longer decrypt. Revoke them and create them again (`RUNBOOK.md`, section 0).
 
+
+### Q11: The live view shows `Live stream not authorised`. Why?
+**Answer:** the socket was refused with close code `4401` (v1.5.1). Every open needs a fresh single-use ticket, which the page fetches when you select an executing task; select the task again. If it happens every time, read the task's `task.live_stream_denied` audit entry: `reason: origin` means the browser's origin does not match the `Host` the API receives (a proxy rewriting `Host`): set `LIVE_STREAM_ALLOWED_ORIGINS`. A refusal does not fall back to frame polling.
+
+### Q12: Why are **Approve Action** and **Deny Action** grey?
+**Answer:** they are active only while the selected task's session is waiting for an action approval (a step with `require_approval`, or a healed target with `SELF_HEALING_ON_HEAL=require_approval`). Decisions are sent as `approver`; an `operator` may view the pending action but not decide. `This action is no longer waiting.` means the request was already decided, timed out, or replaced (`409`).
+
+### Q13: A task stays `executing` after its worker crashed. When is it recovered?
+**Answer:** once its task lock expires (`TASK_LOCK_TTL_SECONDS`, 300 s) the next reaper sweep (every `STUCK_TASK_SWEEP_INTERVAL_SECONDS`, 30 s, on an idle worker) returns it to `queued`; **Recover Stuck Tasks** runs a sweep at once but does not shorten the lock. The task then runs again from step 1.
+
 ---
 
 ## Minimum Acceptance Checklist
 
 - [ ] `/readyz` returns `ready` with `checks.allowlist.ready` and `checks.kms.ready` true.
+- [ ] (v1.5.1) A task whose worker was killed returns to `queued` after its lock expires and completes with `attempt` 2; `task.recovered` is audited; **Recover Stuck Tasks** reports its counts.
+- [ ] (v1.5.1) A live-stream socket without a ticket closes with `4401` and is audited as `task.live_stream_denied`, while the page's own live view streams.
+- [ ] (v1.5.1) A `require_approval` step shows the real target and `[SECRET]` in **Action Approval**; **Approve Action** continues, **Deny Action** ends the task `failed` (`ApprovalDenied`), **Abort** during the wait ends it `aborted`; Step Replay shows the `Approval:` line.
+- [ ] (v1.5.1) A `select` + `wait_for` plan with a `role=` target completes on Chromium, Firefox and WebKit.
+- [ ] (v1.5.1) A pause sent during the last step is applied.
+- [ ] (v1.5.1) `Masked tasks` and the `DLP: Shielded (n)` badge show `masked_tasks_count`.
 - [ ] `/operations` loads with no console or network errors.
 - [ ] A five-step caller-plan task enters `pending_approval`; **Approve selected** turns from grey to green when selected; after approval it runs (`executing`) and completes.
 - [ ] Live frames arrive; **Pause & Take Over (HITL)**, a canvas click, **Send Keys** and **Resume Automation** work with API and worker in separate containers; the audit shows `guard.control.paused`, `guard.human.action`, `guard.control.resumed`.
@@ -243,7 +338,7 @@ Run the PowerShell script at the end of this guide; it must print `v1.5.0 Verifi
 
 ## PowerShell Automated Smoke Verification Script
 
-Execute the following PowerShell script (Windows PowerShell 5.1 or later) against the running Compose stack to verify the core v1.5.0 endpoints:
+Execute the following PowerShell script (Windows PowerShell 5.1 or later) against the running Compose stack to verify the core v1.5.1 endpoints (it needs only the default allowlist):
 
 ```powershell
 $ErrorActionPreference = "Stop"
@@ -267,7 +362,9 @@ Write-Host "KMS: provider $($kms.provider), status $($kms.status)" -ForegroundCo
 
 # 3. DLP status and federation topology
 $dlpStatus = Invoke-RestMethod -Method Get -Uri "$base/v1/ops/dlp/status" -Headers $opHeaders
-Write-Host "DLP Status: $($dlpStatus.status), Active Rules: $($dlpStatus.active_rules.Count)" -ForegroundColor Cyan
+$dlpKeys = $dlpStatus.PSObject.Properties.Name
+if (-not ($dlpKeys -contains "masked_tasks_count") -or ($dlpKeys -contains "masked_elements_count")) { throw "DLP status does not have the v1.5.1 shape" }
+Write-Host "DLP Status: $($dlpStatus.status), Active Rules: $($dlpStatus.active_rules.Count), Masked tasks: $($dlpStatus.masked_tasks_count)" -ForegroundColor Cyan
 $fedNodes = Invoke-RestMethod -Method Get -Uri "$base/v1/ops/federation/nodes" -Headers $opHeaders
 Write-Host "Cluster Status: $($fedNodes.cluster_status), Leader Node: $($fedNodes.leader_node_id)" -ForegroundColor Cyan
 
@@ -317,6 +414,45 @@ $pauseRes = Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/$($task.task_id)
 $resumeRes = Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/$($task.task_id)/resume" -Headers $opHeaders
 Write-Host "Control channel: paused=$($pauseRes.paused) resumed=$($resumeRes.resumed)" -ForegroundColor Yellow
 
+# 6b. v1.5.1 live-stream tickets: a socket without a ticket is closed with 4401, one with a ticket stays open
+$wsBase = "ws://127.0.0.1:8000/v1/tasks/$($task.task_id)/live-stream"
+function Get-WsCloseCode($uri, $waitMs) {
+    $ws = New-Object System.Net.WebSockets.ClientWebSocket
+    $ws.ConnectAsync([Uri]$uri, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    $buffer = New-Object System.ArraySegment[byte] -ArgumentList (, (New-Object byte[] 4096))
+    $cts = New-Object System.Threading.CancellationTokenSource $waitMs
+    try {
+        $ws.ReceiveAsync($buffer, $cts.Token).GetAwaiter().GetResult() | Out-Null
+        return [int]$ws.CloseStatus
+    } catch {
+        return 0   # nothing received before the timeout: the socket stayed open
+    } finally {
+        $ws.Dispose()
+    }
+}
+$refused = Get-WsCloseCode $wsBase 5000
+if ($refused -ne 4401) { throw "expected close code 4401 without a ticket, got $refused" }
+$ticket = Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/$($task.task_id)/live-stream/ticket" -Headers $opHeaders
+if ($ticket.expires_in -ne 30) { throw "unexpected ticket lifetime $($ticket.expires_in)" }
+$accepted = Get-WsCloseCode "$($wsBase)?ticket=$([Uri]::EscapeDataString($ticket.ticket))" 2000
+if ($accepted -ne 0) { throw "socket with a valid ticket was closed with $accepted" }
+$reused = Get-WsCloseCode "$($wsBase)?ticket=$([Uri]::EscapeDataString($ticket.ticket))" 5000
+if ($reused -ne 4401) { throw "a reused ticket was not refused (got $reused)" }
+Write-Host "Live stream: no ticket -> 4401, valid ticket -> open, reused ticket -> 4401" -ForegroundColor Green
+
+# 6c. v1.5.1 action approval and stuck-task recovery routes
+$approval = Invoke-RestMethod -Method Get -Uri "$base/v1/tasks/$($task.task_id)/action-approval" -Headers $approverHeaders
+if ($approval.pending -ne $false) { throw "a completed task has a pending action approval" }
+$status = $null
+try {
+    Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/$($task.task_id)/action-approval/not-pending" -Headers $approverHeaders -ContentType "application/json" -Body '{"approved":true,"reason":"smoke"}' | Out-Null
+} catch {
+    $status = $_.Exception.Response.StatusCode.value__
+}
+if ($status -ne 409) { throw "expected 409 for a decision without a pending approval, got $status" }
+$recovery = Invoke-RestMethod -Method Post -Uri "$base/v1/ops/tasks/recover-stuck" -Headers $opHeaders
+Write-Host "Action approval: pending=$($approval.pending), stale decision -> 409; Recover stuck: scanned $($recovery.scanned), requeued $(@($recovery.requeued).Count), dead-lettered $(@($recovery.dead_lettered).Count), republished $(@($recovery.republished).Count)" -ForegroundColor Green
+
 # 7. Cross-browser matrix dispatch (Chromium, Firefox, WebKit)
 $matrixBody = @{
     title = "E2E Cross-Browser Matrix Suite"
@@ -330,5 +466,5 @@ $matrixRes = Invoke-RestMethod -Method Post -Uri "$base/v1/tasks/matrix" -Header
 $matrixSummary = Invoke-RestMethod -Method Get -Uri "$base/v1/tasks/matrix/$($matrixRes.matrix_id)" -Headers $opHeaders
 Write-Host "Matrix $($matrixRes.matrix_id): $($matrixRes.total_tasks) tasks, summary lists $($matrixSummary.tasks.Count)" -ForegroundColor Cyan
 
-Write-Host "v1.5.0 Verification Completed Successfully!" -ForegroundColor Green
+Write-Host "v1.5.1 Verification Completed Successfully!" -ForegroundColor Green
 ```

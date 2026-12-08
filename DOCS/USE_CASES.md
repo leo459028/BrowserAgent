@@ -139,7 +139,7 @@ This document details verified operational patterns and enterprise use cases for
 ## 15. Real-Time Telemetry Broadcasting & Online Abort
 - **Context**: Operator observes misbehaving or looping automation tasks.
 - **Workflow**:
-  1. Operator selects the executing task; the **Live Screen & Remote Takeover** card streams frames (`WS /v1/tasks/{id}/live-stream`, one frame per action).
+  1. Operator selects the executing task; the **Live Screen & Remote Takeover** card fetches a single-use ticket (`POST /v1/tasks/{id}/live-stream/ticket`, v1.5.1) and streams frames (`WS /v1/tasks/{id}/live-stream?ticket=...`, one frame per action).
   2. If the agent enters an unexpected page or loop, operator clicks **`Abort`** (`POST /v1/tasks/{id}/abort`).
   3. The abort command reaches the worker through the control channel; the session applies it at the start of its next step (an action already running, including a `wait`, is not interrupted), closes the context and the task ends `aborted`.
 
@@ -214,3 +214,15 @@ This document details verified operational patterns and enterprise use cases for
   3. When the task completes, the session vault encrypts the browser `storage_state` under the configured KMS (no fallback keys) and stores it as a `storage_state` artifact named `portal-admin`.
   4. Later inspection tasks set `metadata.use_session: "portal-admin"` and start already logged in.
   5. Operators check it with **Validate** in **Session Vault**; **Revoke** (admin) makes every later task using it end `failed` (`VaultError`). After a KMS change, sessions that no longer decrypt are listed as `invalid` and must be re-created this way.
+
+---
+
+## 23. Approving a Single Payment Click (v1.5.1)
+- **Context**: A finance team automates a supplier-portal payment run. Everything up to the final **Pay now** click may run unattended, but the click itself moves money and must be confirmed by a person, at the moment it happens, against what is actually on screen.
+- **Workflow**:
+  1. The integration submits `POST /v1/tasks` with a caller plan, e.g. `goto https://portal.example.com/payments/batch/1042` → `select #currency` value `EUR` → `fill #reference` value `INV-1042` → `wait_for #pay-now` with `timeout_ms: 10000` → `click #pay-now` with `"require_approval": true` → `wait_for .payment-confirmation` → `screenshot`. Any value that should not appear in events (for example an internal approval code) is a `fill` with `"secret": true`.
+  2. An approver approves the task as usual (**Approve selected**). The worker runs the first steps without stopping.
+  3. Before step 5 the session stops: the step shows `Approval: pending` and the **Action Approval** panel shows `Step 5 is waiting for approval.`, Kind `click`, Target `#pay-now`, the current URL, Reason `plan step requires approval` and an `Expires in …s` countdown (`ACTION_APPROVAL_TIMEOUT_SECONDS`, default 300). A `secret` value appears only as `[SECRET]` (the API adds its length as `value_length`).
+  4. The approver checks the live frame (amount, beneficiary), types a note such as `Checked against INV-1042` and presses **Approve Action** (`POST /v1/tasks/{id}/action-approval/{request_id}`). The click runs, the task completes, the audit shows `task.action_approved` with the note and Visual Step Replay shows `Approval: approved by approver@example.com — Checked against INV-1042`.
+  5. If the page looks wrong, **Deny Action** ends the task `failed` (`ApprovalDenied`, no retry, no DLQ) without clicking; no decision within the timeout ends it `failed` (`ApprovalTimeout`); an operator's **Abort** during the wait ends it `aborted`. A second approver pressing a button after the first decision gets `This action is no longer waiting.` (`409`): the decision is bound to the `request_id` that was shown.
+  6. With `SELF_HEALING_ON_HEAL=require_approval`, the same panel also appears whenever the session had to heal a broken selector, showing the original target, the healed one, the strategy and the confidence, so a click never lands on a substitute element unseen.

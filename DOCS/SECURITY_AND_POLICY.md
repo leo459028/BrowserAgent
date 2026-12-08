@@ -32,6 +32,9 @@ Deploying autonomous browser agents in production environments presents signific
                                                   +---> [ DLP blur init script + event Redactor ]
                                                   +---> [ Control channel: pause / takeover / abort ]
                                                   +---> [ Heuristic self-healing + policy re-check ]
+                                                  +---> [ Action-level approval (require_approval step,
+                                                  |       on_heal) -> Approve Action / Deny Action ]
+                                                  +---> [ Run fencing: run_id + task lock ]
                                                   |
                                                   v
                                     [ Sanitized Artifact & Audit Store ]
@@ -67,6 +70,10 @@ BrowserAgent supports multiple enterprise identity modes:
 | Inspect Telemetry / Traces / Alerts | :x: | :x: | :white_check_mark: | :white_check_mark: |
 | HITL Takeover (Pause / Interact / Resume) | :x: | :x: | :white_check_mark: | :white_check_mark: |
 | Online Task Abort | :x: | :x: | :white_check_mark: | :white_check_mark: |
+| Live-stream ticket / live frame (own tenant) | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| View pending action approval | :x: | :white_check_mark: | :white_check_mark: | :white_check_mark: |
+| Decide action approval (Approve Action / Deny Action) | :x: | :white_check_mark: | :x: | :white_check_mark: |
+| Recover Stuck Tasks (`POST /v1/ops/tasks/recover-stuck`) | :x: | :x: | :white_check_mark: | :white_check_mark: |
 | DLQ Single & Bulk Replay / Quarantine | :x: | :x: | :white_check_mark: | :white_check_mark: |
 | Session Vault List / Validate | :x: | :x: | :white_check_mark: | :white_check_mark: |
 | Session Vault One-Click Revoke | :x: | :x: | :x: | :white_check_mark: |
@@ -103,6 +110,43 @@ To prevent confidential enterprise secrets from leaking into execution artifacts
 4. **Non-Repudiation Audit Logging**:
    - Every pause, resume and human action is audited (`task.paused_for_hitl`, `task.resumed_from_hitl`, `guard.control.paused`, `guard.control.resumed` with `operator` and `duration_seconds`, `guard.human.action`).
 5. **Transport**: commands travel through the Redis list `ba:control:{task_id}`; if Redis is unreachable the routes return `503` rather than silently dropping a command.
+
+---
+
+## Live-Stream WebSocket Authentication (v1.5.1)
+
+A browser cannot attach an `Authorization` header to a WebSocket, so the socket is authenticated with a short-lived ticket:
+
+1. The page calls `POST /v1/tasks/{id}/live-stream/ticket` (a normal authenticated route; any role; the task must be in the caller's tenant, otherwise `404`). The server returns 32 random bytes as a URL-safe string, valid for `LIVE_STREAM_TICKET_TTL_SECONDS` (30 s), bound to the task, tenant and email, stored as `ba:ws-ticket:{ticket}` (Redis) or in the API process (`memory`).
+2. The page opens `WS /v1/tasks/{id}/live-stream?ticket=<ticket>`. The server checks the **Origin** first: it must be in `LIVE_STREAM_ALLOWED_ORIGINS` or, when that is empty, have the same `host[:port]` as the request's `Host`; a missing `Origin` (non-browser client) is allowed. This blocks cross-site WebSocket hijacking from another page in the operator's browser. A ticket presented from a refused origin is consumed.
+3. The ticket is consumed atomically (`GETDEL`): single use, expired tickets and tickets for another task are refused.
+
+A refusal is accepted and closed with code `4401` without sending any frame, and audited as `task.live_stream_denied` (reason only; never the ticket). The ticket is required even when `AUTH_ENABLED=false`. Ticket values are credentials: the logging filter replaces `ticket=<value>` with `ticket=[REDACTED]` in the root handler and in uvicorn's access and error loggers. `GET /v1/tasks/{id}/live-frame` checks the tenant too (`404`).
+
+**Breaking change**: clients that opened the socket directly must fetch a ticket first. Behind a proxy that rewrites `Host`, set `LIVE_STREAM_ALLOWED_ORIGINS` (see `CONFIGURATION.md`).
+
+---
+
+## Action-Level Approval (v1.5.1)
+
+Task approval decides whether a task may run; action-level approval decides whether one specific action may run, at the moment it is about to run.
+
+- **Triggers**: a plan step with `"require_approval": true` (rule `plan_step`; a policy deny still wins, the flag can only make a step stricter) and, with `SELF_HEALING_ON_HEAL=require_approval`, any action on a healed target (rule `on_heal`; `deny` refuses them).
+- **What the approver sees** is built in the worker from the redacted request: kind, target (and the original target, strategy and confidence for a healed one), value, URL, reason, rule, expiry. Every string goes through the task's `Redactor` with the request's secret values; a `secret` step shows `[SECRET]` plus `value_length` only.
+- **Binding to `request_id`**: the decision route takes the `request_id` displayed to the approver; the broker accepts it only if it is the pending request of that task, and only once (first wins, `ba:approval:decided:{task_id}:{request_id}` set with `NX`). A late, repeated or mismatched decision gets `409`, so an approval can never apply to a different action than the one shown.
+- **Roles**: `approver` and `admin` decide; `operator` may view. Decisions are audited (`task.action_approved` / `task.action_denied`) and stored on the step (`output_data.approval`).
+- **Fail closed**: no decision within `ACTION_APPROVAL_TIMEOUT_SECONDS` (300) fails the task (`ApprovalTimeout`); a denial fails it (`ApprovalDenied`); neither is retried or sent to the DLQ. A broker (Redis) failure during the wait also fails the task closed (`ApprovalDenied`, message naming `ControlUnavailable`), within the timeout. Abort during the wait resolves the approval with a reserved `aborted` marker that the decision route never sets, so only an abort ends the task `aborted`.
+
+## Secret Plan Values (v1.5.1)
+
+A `fill` or `select` step with `"secret": true` marks its `value` as a secret argument of the core request: it is `[SECRET]` in every session event, `guard.*` audit row, error text and the approval panel. The value is still stored in plaintext in `tasks.metadata.plan` and the step's `input_data`, so plans must still not carry real credentials; use human takeover and the Session Vault for logins.
+
+## Run Ownership and Fencing (v1.5.1)
+
+- Each worker process has a unique task-lock owner (`<WORKER_SERVICE_ID>:<12 hex>`), so two workers sharing `WORKER_SERVICE_ID` cannot renew or release each other's lock.
+- When a run starts it writes a fresh `metadata.reliability.run_id`. Its later writes (step rows, audit sink, final status, the last one under `SELECT ... FOR UPDATE`) first check the task still carries that `run_id`; otherwise the write is dropped and `task.stale_run_discarded` is audited once.
+- If the heartbeat cannot renew the lock, an in-process flag injects an `abort` (`reason: lock_lost`) at the session's next control check; the flag never goes through `ba:control:{task_id}`, so it cannot reach a newer run.
+- **Remaining risk**: the browser action in flight when the lock is lost may still complete on the target site. Database state and later actions are protected.
 
 ---
 
@@ -167,8 +211,10 @@ The core library is fail-closed by default; since v1.5.0 the platform worker run
 
 ---
 
-## Open Items (v1.5.0)
+## Open Items (v1.5.1)
 
-- **Live-stream WebSocket is not authenticated**: `WS /v1/tasks/{task_id}/live-stream` accepts any client that knows the task id and streams its frames (masked fields are blurred, but other page content is visible). Restrict network access to the API until authentication is added.
 - **Human takeover actions are not policy-checked** (by design, see above).
-- **Vault KMS provider** is tested against a stubbed Transit transport only, not a live Vault server.
+- **In-flight action on lock loss**: see *Run Ownership and Fencing*.
+- Closed in v1.5.1: the live-stream WebSocket is authenticated (tickets and origin check); the Vault KMS provider is tested against a real Vault dev server (`tests/platform/test_kms_vault_integration.py`, `docker-compose.vault.yml`) in addition to the stubbed transport.
+
+*History (v1.5.0)*: the live-stream WebSocket accepted any client that knew the task id; the Vault provider was tested against a stubbed transport only.

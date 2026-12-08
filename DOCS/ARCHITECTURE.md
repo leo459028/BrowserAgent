@@ -2,7 +2,7 @@
 
 BrowserAgent is engineered around a decoupled tripartite architecture: the **Control Plane**, the **Data Plane**, and the **Governance & Safety Layer**.
 
-Version **1.5.0** (the platform worker runs every task through the `browser_guard` governed session core) builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
+Version **1.5.1** (hardening of v1.5.0, whose platform worker runs every task through the `browser_guard` governed session core: stuck-task recovery, run fencing, live-stream tickets, action-level approval) builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
 - **Bidirectional Remote Takeover (Human-in-the-Loop)**
 - **Cross-Browser Matrix Execution Engine (Chromium, Firefox, WebKit)**
 - **Zero-Trust Dynamic DLP (Data Loss Prevention) Pipeline**
@@ -126,12 +126,13 @@ Available Diagram Assets:
 | **Federation Manager** | `src/browser_agent/services/federation.py` | `ClusterFederationManager`: node heartbeat registry and leader lease held in the API process memory (optionally mirrored to `cluster_nodes`), leader replaced when its heartbeat is older than `FEDERATION_LEASE_TTL_SECONDS` (default 30 s), admin re-election. No Redis lease. |
 | **Zero-Trust Dynamic DLP** | `src/browser_agent/services/dlp.py` + `browser_guard` | Regex sanitization of Bearer tokens and API keys in metadata and logs (`GET /v1/ops/dlp/status`). The page mask is the core's context init script (`DEFAULT_MASK_SELECTORS`); event redaction is the core `Redactor`. |
 | **KMS Cryptographic Engine** | `src/browser_agent/crypto/kms.py` | Envelope encryption using AES-256-GCM; drivers for Local Keystore (exactly 32-byte key), AWS KMS (injectable boto3 client) and HashiCorp Vault Transit (`datakey/plaintext`, `decrypt`) with tenant AAD binding. Fails closed: every failure raises `KmsError`, no fallback keys. |
-| **Execution Adapters** | `src/browser_agent/execution/` | Platform implementations of the core ports: `event_sink.py` (`SqlAlchemyEventSink`: live step rows, `guard.*` audits, artifacts, spans), `artifacts.py` (`AsyncArtifactStore`), `vault.py` (`TaskArtifactVaultStore`, `PlatformSessionVault`, `AsyncKms`), `control.py` (`MemoryControlChannel`, `RedisControlChannel`), `live.py` (`MemoryLiveHub`, `RedisLiveHub`), `plan_steps.py` (plan step → `ActionRequest`), `steps.py` (`StepTracker`), `session_run.py` (`run_governed`, failure classification). |
+| **Execution Adapters** | `src/browser_agent/execution/` | Platform implementations of the core ports: `event_sink.py` (`SqlAlchemyEventSink`: live step rows, `guard.*` audits, artifacts, spans), `artifacts.py` (`AsyncArtifactStore`), `vault.py` (`TaskArtifactVaultStore`, `PlatformSessionVault`, `AsyncKms`), `control.py` (`MemoryControlChannel`, `RedisControlChannel`), `live.py` (`MemoryLiveHub`, `RedisLiveHub`), `plan_steps.py` (plan step → `ActionRequest`, `require_approval` / `secret` flags), `steps.py` (`StepTracker`), `session_run.py` (`run_governed`, failure classification, checkpoint after the last step). v1.5.1: `fencing.py` (`new_run_id`, `owns_run`, `LockGuardedControl`, `RunSuperseded`), `tickets.py` (`MemoryTicketStore`, `RedisTicketStore`, `origin_allowed`), `approval.py` (`BrokerApprovalGate`, `MemoryApprovalBroker`, `RedisApprovalBroker`, `build_pending_record`), `policy.py` (`StepApprovalPolicy`). |
+| **Stuck-Task Reaper** | `src/browser_agent/services/recovery.py` | (v1.5.1) `recover_stuck_tasks` re-queues `executing` tasks whose task lock is free and republishes stale `queued` tasks; `maybe_sweep` runs it from the worker loop on idle polls under the lock `reaper:sweep`; `POST /v1/ops/tasks/recover-stuck` runs it for one tenant. |
 | **Control Plane API** | `src/browser_agent/api.py` | FastAPI application exposing tasks, approvals, sessions, videos, schedules, DLP, matrix, and readiness endpoints. |
 | **Operations Console** | `src/browser_agent/templates/operations.html` | Unified web console providing real-time task management, interactive remote takeover, and telemetry dashboards. |
 | **Reliability Primitives** | `src/browser_agent/reliability.py` | Token bucket rate limiting, idempotency key guarantees, distributed task locks, and reliability backend abstractions. |
 | **Artifact Governance** | `src/browser_agent/storage.py` | Local and S3-compatible artifact storage backend with SHA-256 integrity hashing and tenant path containment. |
-| **Worker Consumer Fleet** | `worker/consumer.py`, `worker/runner.py` | Multi-priority Kafka partition consumers (`high`, `queued`, `batch`), dedicated worker pool isolation, retry loops for infrastructure errors (attempt number passed to the runner), task lock heartbeat (`extend_lock`) and `WORKER_MAX_POLL_INTERVAL_SECONDS`. |
+| **Worker Consumer Fleet** | `worker/consumer.py`, `worker/runner.py` | Multi-priority Kafka partition consumers (`high`, `queued`, `batch`), dedicated worker pool isolation, retry loops for infrastructure errors (attempt number passed to the runner), task lock heartbeat (`extend_lock`) and `WORKER_MAX_POLL_INTERVAL_SECONDS`. v1.5.1: unique lock owner per process (`<WORKER_SERVICE_ID>:<12 hex>`), claim under the task lock (clears `recovery_pending`, continues attempt numbers), lost-lock flag that aborts the run, reaper sweep on idle polls. |
 | **Task Runner Lifecycle** | `src/browser_agent/runner.py` | Builds the plan (caller plan validated, or planner with fallback), resolves skills, writes step rows, builds the `SessionConfig`, runs `run_governed`, then records evaluation, self-healing and takeover audits and the final status (`completed`, `review`, `failed`, `aborted`). |
 | **K8s & Helm Blueprints** | `deploy/k8s/`, `deploy/helm/`, `deploy/gitops/` | Production-ready Kubernetes manifests, Enterprise Helm 3 charts, and ArgoCD automated GitOps deployment specs. |
 
@@ -164,11 +165,13 @@ sequenceDiagram
         GS->>Redis: live frame (ba:live:{task_id})
     end
     GS->>S: artifact.written (html, video, trace), session.ended
-    R->>DB: evaluation, final status, metadata (dlp, reliability, error)
+    R->>DB: evaluation, final status (fenced by run_id, SELECT ... FOR UPDATE), metadata (dlp, reliability, error)
     R->>Redis: clear ba:control:{task_id}
 ```
 
-Failure classes: a `GuardError` that is deterministic (`ActionFailed`, `NavigationBlocked`, `PolicyDenied`, `ApprovalDenied`, `VaultError`, invalid caller plan) ends the task `failed`, one HTML capture, no retry, no DLQ. `SessionAborted` (operator abort or pause timeout) ends it `aborted`. `TargetClosedError`, `AuditUnavailable` and non-guard exceptions are infrastructure errors: the consumer retries up to `MAX_TASK_RETRIES` and then publishes to the DLQ. Each retry replays the plan from step 1; `latest_attempt_steps` keeps the replay view on the newest attempt.
+Since v1.5.1 the runner writes a fresh `metadata.reliability.run_id` together with `executing`, and the session runs one more control checkpoint after the last step, so a pause or abort sent during the last step is applied before the run ends.
+
+Failure classes: a `GuardError` that is deterministic (`ActionFailed`, `NavigationBlocked`, `PolicyDenied`, `ApprovalDenied` / `ApprovalTimeout`, `VaultError`, invalid caller plan) ends the task `failed`, one HTML capture, no retry, no DLQ (an approval denied by abort ends it `aborted`). `RunSuperseded` (v1.5.1: the run lost its lock or `run_id`) ends the run without touching the task: no retry, no failure, no DLQ. `SessionAborted` (operator abort or pause timeout) ends it `aborted`. `TargetClosedError`, `AuditUnavailable` and non-guard exceptions are infrastructure errors: the consumer retries up to `MAX_TASK_RETRIES` and then publishes to the DLQ. Each retry replays the plan from step 1; `latest_attempt_steps` keeps the replay view on the newest attempt.
 
 **Redis keys and channels** (when `RELIABILITY_STORE=redis`; otherwise in-process equivalents are used):
 
@@ -177,6 +180,69 @@ Failure classes: a `GuardError` that is deterministic (`ActionFailed`, `Navigati
 | `ba:control:{task_id}` | list (`RPUSH`) | API control routes → worker session | `EXPIRE 3600`; cleared when the task ends |
 | `ba:live:{task_id}` | pub/sub channel | worker frames, API takeover/abort events → `WS /v1/tasks/{id}/live-stream` | — |
 | `ba:live:latest:{task_id}` | string | worker → `GET /v1/tasks/{id}/live-frame` | `EX 600` |
+| `ba:ws-ticket:{ticket}` (v1.5.1) | string | ticket route → WebSocket handshake (`GETDEL`) | `EX LIVE_STREAM_TICKET_TTL_SECONDS` |
+| `ba:approval:pending:{task_id}` (v1.5.1) | string | worker approval gate → `GET .../action-approval` | approval timeout + 60 s |
+| `ba:approval:decision:{task_id}:{request_id}` (v1.5.1) | list | decision route, abort → worker gate (`BLPOP`) | `EX 600` |
+| `ba:approval:decided:{task_id}:{request_id}` (v1.5.1) | string (`SET NX`) | first decision wins | `EX 600` |
+| `lock:task:{task_id}`, `lock:reaper:sweep` | string | worker lock / reaper | `TASK_LOCK_TTL_SECONDS` / sweep interval |
+
+### 0a. Stuck-Task Recovery and Run Fencing (v1.5.1)
+
+```mermaid
+sequenceDiagram
+    participant W1 as Worker A (dies)
+    participant L as Redis lock:task:{id}
+    participant DB as PostgreSQL
+    participant W2 as Worker B (idle poll)
+    participant K as Kafka
+    W1->>L: acquire, heartbeat every TTL/3
+    W1->>DB: executing, reliability.run_id = r1
+    Note over W1: process killed: heartbeat stops
+    L-->>L: expires after TASK_LOCK_TTL_SECONDS
+    W2->>L: acquire lock:reaper:sweep (once per STUCK_TASK_SWEEP_INTERVAL_SECONDS)
+    W2->>DB: executing tasks unchanged > STUCK_TASK_GRACE_SECONDS
+    W2->>L: acquire lock:task:{id} (proves no live worker)
+    W2->>DB: SELECT ... FOR UPDATE; lost steps failed (worker_lost); drop run_id; queued; recovered_count+1, recovery_pending; audit task.recovered
+    W2->>L: release lock:task:{id}
+    W2->>K: republish task (after commit and release)
+    K->>W2: task message
+    W2->>L: acquire lock:task:{id}
+    W2->>DB: clear recovery_pending, attempt = previous + 1, run_id = r2
+    Note over W1,DB: if Worker A was only stalled, its next write sees run_id != r1: dropped, task.stale_run_discarded
+```
+
+After `MAX_TASK_RETRIES` recoveries the reaper fails the task into the DLQ (`WorkerLost`) instead. A worker whose heartbeat finds the lock lost sets an in-process flag; `LockGuardedControl` turns it into an `abort` (`lock_lost`) at the next control check.
+
+### 0b. Action-Level Approval (v1.5.1)
+
+```mermaid
+sequenceDiagram
+    participant GS as GovernedSession (worker)
+    participant G as BrokerApprovalGate
+    participant R as Redis ba:approval:*
+    participant UI as Operations Center (Action Approval panel)
+    participant API as FastAPI
+    GS->>GS: policy: StepApprovalPolicy (plan_step) or on_heal -> require_approval
+    GS->>G: request(action, decision)
+    G->>R: SET ba:approval:pending:{task_id} (redacted record, request_id)
+    G-->>UI: live event approval_state (pending)
+    UI->>API: GET /v1/tasks/{id}/action-approval
+    UI->>API: POST /v1/tasks/{id}/action-approval/{request_id} {approved, reason}
+    API->>R: Lua: pending request_id matches AND SET NX decided -> RPUSH decision
+    API->>API: audit task.action_approved / task.action_denied (409 if not pending)
+    G->>R: BLPOP decision (until ACTION_APPROVAL_TIMEOUT_SECONDS)
+    G->>R: clear pending; mark decided
+    G-->>UI: approval_state (not pending)
+    G->>GS: ApprovalOutcome -> execute, or ApprovalDenied / ApprovalTimeout (task failed)
+```
+
+`POST /v1/tasks/{id}/abort` during the wait pushes a decision with the reserved `aborted` marker, so the session returns `aborted` at once.
+
+### 0c. Live-Stream Ticket Handshake (v1.5.1)
+
+1. The Operations Center calls `POST /v1/tasks/{id}/live-stream/ticket` (authenticated, tenant-checked) and receives `{ticket, expires_in}`.
+2. It opens `WS /v1/tasks/{id}/live-stream?ticket=...`; the API checks `Origin` (`LIVE_STREAM_ALLOWED_ORIGINS` or same host), consumes the ticket (`GETDEL ba:ws-ticket:{ticket}`) and compares its task id.
+3. On success it subscribes to `ba:live:{task_id}`; on refusal it accepts, closes with `4401`, and audits `task.live_stream_denied`; the page shows `Live stream not authorised` and does not fall back to polling.
 
 ### 1. Bidirectional Remote Takeover (HITL) Control Flow
 1. While monitoring live browser streaming in the Operations Center, an operator encounters an interactive roadblock (e.g., CAPTCHA, 2FA challenge).

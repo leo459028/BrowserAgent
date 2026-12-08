@@ -21,3 +21,11 @@ data:
   MINIO_BUCKET: "browser-agent"
   SCHEDULER_ENABLED: "true"
   WORKER_RECORD_VIDEO_DEFAULT: "false"
+  # v1.5.1 hardening (defaults from config.py)
+  LIVE_STREAM_TICKET_TTL_SECONDS: "30"
+  LIVE_STREAM_ALLOWED_ORIGINS: ""  # set to the public origin(s) when the ingress rewrites Host
+  SELF_HEALING_ON_HEAL: "allow"
+  ACTION_APPROVAL_TIMEOUT_SECONDS: "300"
+  STUCK_TASK_GRACE_SECONDS: "60"
+  STUCK_QUEUED_SECONDS: "900"
+  STUCK_TASK_SWEEP_INTERVAL_SECONDS: "30"

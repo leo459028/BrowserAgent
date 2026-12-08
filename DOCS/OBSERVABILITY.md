@@ -14,7 +14,8 @@ BrowserAgent provides comprehensive observability across the lifecycle of browse
 | `GET /v1/ops/alerts` | Operator / Admin | Real-time evaluation of 7 operational reliability rules. |
 | `GET /v1/ops/kms/status` | Operator / Admin | Real data-key round trip against the configured KMS provider: `status` `active` or `unavailable` (with `error`); never a 500. |
 | `GET /v1/ops/queues` | Operator / Admin | Real-time queue depths across priority topics (`high`, `queued`, `batch`) and worker pool bindings. |
-| `GET /v1/ops/dlp/status` | Operator / Admin | Active Zero-Trust DLP status, regex rule catalogs, and masking policies. |
+| `GET /v1/ops/dlp/status` | Operator / Admin | DLP settings, regex rule names and `masked_tasks_count` (tasks of the tenant with `dlp_masked = true`, v1.5.1). |
+| `POST /v1/ops/tasks/recover-stuck` | Operator / Admin | (v1.5.1) One stuck-task reaper sweep for the caller's tenant: `scanned`, `requeued`, `dead_lettered`, `republished`. |
 | `GET /v1/ops/federation/nodes` | Operator / Admin | Multi-cluster federation topology, node heartbeats, and leader lease status. |
 | `POST /v1/ops/federation/heartbeat` | Operator / Admin | Periodic node heartbeat registration and active schedule counters. |
 | `POST /v1/ops/federation/re-election` | Admin | Manually triggers leadership re-election for disaster recovery drills. |
@@ -27,7 +28,9 @@ BrowserAgent provides comprehensive observability across the lifecycle of browse
 | `GET /v1/ops/otlp/status` | Operator / Admin | Reports OpenTelemetry OTLP Batch Span Exporter telemetry metrics. |
 | `POST /v1/ops/otlp/flush` | Admin | Immediately flushes all buffered trace spans to external OTLP collectors. |
 | `POST /v1/ops/alerts/test-dispatch` | Operator / Admin | Dispatches an immediate test alert to Slack/Discord webhooks. |
-| `WS /v1/tasks/{task_id}/live-stream` | **Not authenticated** (open item) | JPEG frames from the worker's session: one per action, one per second while paused. |
+| `POST /v1/tasks/{task_id}/live-stream/ticket` | Creator / Approver / Operator / Admin (own tenant) | (v1.5.1) Single-use ticket for the live-stream socket, `expires_in` 30 s. |
+| `WS /v1/tasks/{task_id}/live-stream?ticket=` | Ticket + Origin check (v1.5.1) | JPEG frames from the worker's session: one per action, one per second while paused. Refusals close with `4401` and audit `task.live_stream_denied`. |
+| `GET /v1/tasks/{task_id}/action-approval` | Approver / Operator / Admin | (v1.5.1) The redacted action waiting for approval, or `{"pending": false}`. |
 | `POST /v1/sessions/{session_name}/validate`| Operator / Admin | Performs cryptographic decryption round-trip verifying stored credential integrity. |
 | `GET /metrics` | Operator / Admin | Prometheus-formatted metrics scrape endpoint. |
 
@@ -46,6 +49,7 @@ Exposed via `GET /metrics`:
 - `browser_agent_http_request_duration_seconds`: HTTP request latency histogram.
 - `browser_agent_auth_failures_total`: Total authentication/authorization rejections.
 - `browser_agent_production_readiness`: Gauge indicating production hardening compliance (1 = ready, 0 = degraded/not ready).
+- `browser_agent_tasks_recovered_total{outcome}` (v1.5.1): tasks handled by the stuck-task reaper; `outcome` is `requeued` (worker lost, task back to `queued`), `dead_lettered` (recovery limit `MAX_TASK_RETRIES` reached, task to the DLQ; also counted in `browser_agent_tasks_dlq_total`) or `republished` (stale `queued` task republished). Counted in the process that ran the sweep: the worker for automatic sweeps, the API for **Recover Stuck Tasks**.
 
 ---
 
@@ -63,9 +67,20 @@ Monitored in real time via `GET /v1/ops/queues`:
 - **Per-step spans**: for every plan step the worker's event sink records a span `browser.step:<action>` (service `browser-agent-worker`) in the task's trace, with the **measured** `duration_ms` of the action, status `ok` or `error`, and attributes `task_id`, `step_no`, `action_type`, `target`, `attempt`, `self_healed`. The step row's `output_data.span_id` is the span id. Durations come from the core's per-action timing (on Windows the clock resolution is ~15.6 ms, so very short actions may show 0 or 15–16 ms).
 - **`guard.*` audit trail**: every `browser_guard` session event is written to `audit_logs` as `guard.<event type>` (e.g., `guard.action.requested`, `guard.action.completed`, `guard.action.failed`, `guard.navigation.blocked`, `guard.control.paused`, `guard.human.action`, `guard.session.ended`) with the redacted payload, gapless `seq`, `session_id`, `attempt`, `correlation_id` and `step_no`. If the audit store cannot be written, the action does not run (`AuditUnavailable`, an infrastructure error that is retried).
 
+## Reliability, Approval and Live-Stream Audit Actions (v1.5.1)
+
+| Audit action | Actor | Payload | Meaning |
+| :--- | :--- | :--- | :--- |
+| `task.recovered` | `service:reaper` (automatic) or the operator (manual route) | `recovered_count`, `lost_run_id`, `attempt`, `steps_failed`, `reaper`, `correlation_id` | A task whose worker died was returned to `queued`. |
+| `task.stale_run_discarded` | `service:<WORKER_SERVICE_ID>` | `run_id`, `attempt`, `reason` (`lock_lost` / `superseded`) | A run that lost the task dropped its writes. |
+| `task.live_stream_denied` | the ticket's email, if a ticket was consumed | `reason` (`origin`, `ticket_missing`, `ticket_invalid`, `ticket_task_mismatch`), `origin` | A live-stream socket was refused (`4401`). |
+| `task.action_approved` / `task.action_denied` | the approver | `request_id`, `reason` | Decision on a pending action. |
+
+The session's own events stay in the `guard.*` trail: `guard.approval.requested` and `guard.approval.resolved` (with `approved`, `approver`, `reason`, `timed_out`) bracket every action-level approval, and the live channel carries `approval_state` events that refresh the **Action Approval** panel. Uvicorn access and error log lines redact `ticket=` query values (`ticket=[REDACTED]`).
+
 ## Live Stream & Takeover Telemetry
 
-- **Frames**: the session's frame sink publishes a JPEG frame after every action and once per second while paused (`paused: true`, `action: "human_takeover"`). With `RELIABILITY_STORE=redis` frames go to the pub/sub channel `ba:live:{task_id}` and the latest one to `ba:live:latest:{task_id}` (600 s), so the API container serves them to `WS /v1/tasks/{id}/live-stream` and `GET /v1/tasks/{id}/live-frame`.
+- **Frames**: the session's frame sink publishes a JPEG frame after every action and once per second while paused (`paused: true`, `action: "human_takeover"`). With `RELIABILITY_STORE=redis` frames go to the pub/sub channel `ba:live:{task_id}` and the latest one to `ba:live:latest:{task_id}` (600 s), so the API container serves them to `WS /v1/tasks/{id}/live-stream` (ticket required since v1.5.1) and `GET /v1/tasks/{id}/live-frame`.
 - **Events**: the API publishes `takeover_state` (pause / resume) and `aborted` events on the same channel.
 - A failed frame publish is logged by the worker and never fails the task.
 
@@ -162,6 +177,6 @@ Endpoints `GET /v1/tasks/{task_id}/replay` and `GET /v1/tasks/{task_id}/video` p
 
 ## Zero-Trust DLP & Federation Observability
 
-- **DLP Status**: `GET /v1/ops/dlp/status` reports active regex filters and CSS blur status. Its `masked_elements_count` is not driven by task execution (known limit).
+- **DLP Status**: `GET /v1/ops/dlp/status` reports the DLP settings, the active regex rule names and `masked_tasks_count`, the number of tasks of the caller's tenant with `tasks.dlp_masked = true` (read from the database). The Operations Center shows it as `Masked tasks` and in the badge `DLP: Shielded (<n>)`. (v1.5.0 reported `masked_elements_count` / `redacted_strings_count`, which nothing drove; both were removed in v1.5.1.)
 - **DLP Task Flag**: Persisted with `task.dlp_masked = True` and `metadata.dlp` (`enabled`, `mask: "context_init_script"`, `mask_selectors_count`, `redact_tokens`).
 - **Cluster Topology**: `GET /v1/ops/federation/nodes` monitors node heartbeats, active schedule distributions, and leader lease expirations across geographic regions.
