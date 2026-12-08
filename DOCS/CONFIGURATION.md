@@ -9,21 +9,21 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | Variable | Default / Example | Description |
 | :--- | :--- | :--- |
 | `APP_NAME` | `browser-agent` | Application name displayed in OpenAPI documentation and headers. |
-| `APP_VERSION` | `1.5.0-alpha.1` | Semantic release version. |
+| `APP_VERSION` | `1.5.0` | Semantic release version. |
 | `APP_ENV` | `local` | Deployment environment identifier (`local`, `staging`, `production`). |
 | `APP_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `APP_SECRET_KEY` | `change-me` | Secret key used to sign local development HS256 tokens. Must be modified in production. |
 | `DEFAULT_BROWSER_ENGINE` | `chromium` | Default Playwright execution engine (`chromium`, `firefox`, `webkit`). |
 | `DLP_ENABLED` | `true` | Enables Zero-Trust Dynamic Data Loss Prevention (DLP). |
-| `DLP_MASK_PASSWORDS` | `true` | Injects dynamic CSS Gaussian blur masks (`filter: blur(8px)`) onto password input elements. |
-| `DLP_REDACT_TOKENS` | `true` | Enables regex-based redaction of Bearer tokens, API keys, and sensitive secrets in metadata. |
+| `DLP_MASK_PASSWORDS` | `true` | With `DLP_ENABLED`, the worker passes `DEFAULT_MASK_SELECTORS` to the session: a context init script blurs (`filter: blur(8px)`) password inputs and the other masked selectors before first paint. |
+| `DLP_REDACT_TOKENS` | `true` | With `DLP_ENABLED`, enables the session `Redactor`: Bearer tokens, API keys and secrets are redacted from every event and `guard.*` audit payload. |
 | `FEDERATION_ENABLED` | `true` | Enables multi-cluster scheduling federation and disaster recovery failover. |
 | `FEDERATION_NODE_ID` | `node-local-1` | Unique node identifier in the multi-cluster federation topology. |
 | `FEDERATION_REGION` | `local-dev` | Geographic or cloud region identifier for the node (e.g., `us-east-1`). |
-| `FEDERATION_HEARTBEAT_INTERVAL_SECONDS` | `10` | Heartbeat interval (seconds) for renewing distributed leader leases. |
-| `FEDERATION_LEASE_TTL_SECONDS` | `30` | Expiration TTL (seconds) for scheduler leader leases before triggering re-election. |
-| `REMOTE_TAKEOVER_ENABLED` | `true` | Enables bidirectional remote takeover and Human-in-the-Loop (HITL) interactive channel. |
-| `REMOTE_TAKEOVER_TIMEOUT_SECONDS` | `300` | Maximum wait timeout (seconds) for an operator during a paused takeover session. |
+| `FEDERATION_HEARTBEAT_INTERVAL_SECONDS` | `10` | Heartbeat interval (seconds) for federation nodes. |
+| `FEDERATION_LEASE_TTL_SECONDS` | `30` | A leader whose last heartbeat is older than this is replaced on the next election check. The lease is held in the API process memory by `ClusterFederationManager` (no Redis lease). |
+| `REMOTE_TAKEOVER_ENABLED` | `true` | When true the worker gives each session the control channel (pause / resume / abort / human actions). With `false`, the control routes still queue commands but no session reads them. |
+| `REMOTE_TAKEOVER_TIMEOUT_SECONDS` | `300` | A pause that is not resumed within this many seconds **aborts** the task (`aborted`). |
 | `AUTH_ENABLED` | `true` | Enforces authentication and RBAC checks across protected endpoints. |
 | `AUTH_MODE` | `local` | Authentication mode: `local` (HS256 tokens) or `jwks` (RS256 IdP verification). |
 | `AUTH_JWKS_URL` | `https://idp.example/jwks.json` | JWKS endpoint URL for fetching RS256 public keys. |
@@ -36,23 +36,23 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `AUTH_OIDC_CLIENT_ID` | `browser-agent-client` | Client ID for Enterprise OIDC Authorization Code Flow. |
 | `AUTH_OIDC_CLIENT_SECRET` | `secret` | Client Secret for Enterprise OIDC Authorization Code Flow. |
 | `AUTH_OIDC_REDIRECT_URI` | `http://localhost:8000/v1/auth/oidc/callback` | Callback redirect URI registered with the identity provider. |
-| `KMS_PROVIDER` | `local` | Key Management Service provider driver (`local`, `aws`, `vault`). |
+| `KMS_PROVIDER` | `local` | Key Management Service provider driver (`local`, `aws`, `vault`). Every provider fails closed: no fallback keys; any failure raises `KmsError`. Check with `GET /v1/ops/kms/status`. |
 | `KMS_KEY_ID` | `local-kek-v1` | Key identifier for the Key Encryption Key (KEK). |
-| `KMS_MASTER_KEY` | `01234567890123456789012345678901` | 32-byte master key for local AES-256-GCM envelope encryption. |
+| `KMS_MASTER_KEY` | `01234567890123456789012345678901` | Local AES-256-GCM key-encryption key. Must be **exactly 32 bytes** (UTF-8): any other length raises `KmsError` (no padding or truncation), `/readyz` reports `checks.kms.ready: false` and status `degraded`. The vault is built only for tasks with `use_session` or `save_session_as`, so a wrong key fails those tasks (retried, then DLQ) and leaves other tasks running. |
 | `KMS_REGION` | `us-east-1` | AWS region when using `KMS_PROVIDER=aws`. |
-| `VAULT_ADDR` | `http://localhost:8200` | HashiCorp Vault server address when using `KMS_PROVIDER=vault`. |
-| `VAULT_TOKEN` | `vault-token` | HashiCorp Vault authentication token. |
+| `VAULT_ADDR` | `http://localhost:8200` | HashiCorp Vault server address when using `KMS_PROVIDER=vault`. Since v1.5.0 it is used for real: `POST {VAULT_ADDR}/v1/transit/datakey/plaintext/{KMS_KEY_ID}` and `POST {VAULT_ADDR}/v1/transit/decrypt/{KMS_KEY_ID}` (5 s timeout). |
+| `VAULT_TOKEN` | (empty) | Vault token sent as `X-Vault-Token`. Empty means every Vault KMS call raises `KmsError`. |
 | `MULTI_PRIORITY_ENABLED` | `true` | Enables priority topic partitioning (`agent.tasks.high`, `queued`, `batch`). |
 | `QUEUE_HIGH_TOPIC` | `agent.tasks.high` | High-priority task Kafka topic. |
 | `QUEUE_DEFAULT_TOPIC` | `agent.tasks.queued` | Standard-priority task Kafka topic. |
 | `QUEUE_BATCH_TOPIC` | `agent.tasks.batch` | Low-priority batch task Kafka topic. |
 | `WORKER_POOL` | `default` | Worker pool identifier for topic subscription isolation. |
-| `LIVE_BROADCAST_ENABLED` | `true` | Enables real-time browser frame streaming via WebSockets. |
+| `LIVE_BROADCAST_ENABLED` | `true` | When true the worker gives each session the live hub as frame sink (one JPEG frame per action, one per second while paused). |
 | `SELF_HEALING_ENABLED` | `true` | Enables heuristic multi-attribute selector self-healing cascade. |
-| `SELF_HEALING_THRESHOLD` | `0.75` | Declared in settings but not read by the engine today; the effective self-healing threshold is `0.65` (the engine's default, also used by `browser_guard`). Phase 2 aligns the setting. |
+| `SELF_HEALING_THRESHOLD` | `0.65` | Similarity a healed selector must reach. Read by the worker since v1.5.0: `HeuristicLocatorResolver(SELF_HEALING_THRESHOLD)`. |
 | `DATABASE_URL` | `postgresql+psycopg://agent:agent@postgres:5432/agent` | PostgreSQL database connection string. |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis instance connection string. |
-| `RELIABILITY_STORE` | `redis` | Reliability backend store (`redis` or `memory`). |
+| `RELIABILITY_STORE` | `memory` (code default; `redis` in `.env.example` and Compose) | Reliability backend store (`redis` or `memory`). Also selects the control channel and live hub: `redis` uses `ba:control:{task_id}` and `ba:live:{task_id}` so API and worker can run in separate containers; `memory` works only when both run in one process. |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | Kafka broker bootstrap list. |
 | `DLQ_TOPIC` | `agent.tasks.dlq` | Dead Letter Queue topic for permanently failed tasks. |
 | `ARTIFACT_BACKEND` | `local` | Artifact storage driver (`local` or `s3`). The local Compose stack uses `local` (shared `artifacts` volume); `docker-compose.s3.yml` and the production Compose file use `s3`. |
@@ -61,11 +61,12 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `MINIO_ACCESS_KEY` | `minio` | S3 storage access key ID. |
 | `MINIO_SECRET_KEY` | `minio12345` | S3 storage secret access key. |
 | `MINIO_BUCKET` | `browser-agent` | S3 bucket name for task artifacts and session vaults. |
-| `ALLOWLIST_DOMAINS` | `example.com,example.org` | Comma-separated domain boundary allowlist for browser navigation. |
+| `ALLOWLIST_DOMAINS` | `example.com,example.org` | Comma-separated navigation allowlist (exact host or any subdomain, case-insensitive). **Empty denies everything** (`/readyz` reports `degraded`); `*` allows all hosts explicitly. Applied at task creation (`metadata.domains`, plan `goto` URLs) and by the session to every navigation. |
 | `TASK_CREATE_RATE_LIMIT_PER_MINUTE` | `60` | Client rate limit per minute for task submissions. |
-| `TASK_LOCK_TTL_SECONDS` | `300` | Distributed lock lease duration for executing workers. |
-| `MAX_TASK_RETRIES` | `2` | Maximum retry attempts before routing a task to DLQ. |
-| `TASK_TIMEOUT_SECONDS` | `120` | Execution timeout per task in seconds. |
+| `TASK_LOCK_TTL_SECONDS` | `300` | Distributed lock lease duration for executing workers; a heartbeat thread renews it while a task runs. |
+| `MAX_TASK_RETRIES` | `2` | Attempts for infrastructure errors before routing a task to the DLQ. Deterministic step failures are never retried. |
+| `WORKER_MAX_POLL_INTERVAL_SECONDS` | `1800` | Kafka consumer `max_poll_interval_ms` (in seconds) so a long task, including a paused takeover, does not trigger a consumer-group rebalance. |
+| `TASK_TIMEOUT_SECONDS` | `120` | Per-action timeout in seconds (`SessionConfig.action_timeout_seconds`). With self-healing on, a missing target is probed for at most 3 s before the resolver runs. |
 | `BROWSER_HEADLESS` | `true` | Launches Playwright in headless mode. |
 | `WORKER_SERVICE_ID` | `worker-local` | Worker identity recorded in execution audit logs. |
 | `WORKER_RECORD_VIDEO_DEFAULT` | `true` | Automatically records WebM full-session video for every task run. |
@@ -89,7 +90,7 @@ BrowserAgent provides production-ready Helm 3 chart templates under `deploy/helm
 
 ```text
 deploy/helm/browser-agent/
-├── Chart.yaml                  # Chart definition (version 1.5.0-alpha.1)
+├── Chart.yaml                  # Chart definition (version 1.5.0)
 ├── values.yaml                 # Production default configurations
 └── templates/
     ├── NOTES.txt               # Post-installation instructions
@@ -169,7 +170,7 @@ Baseline production hardening checks:
 | `api` | 8000 | FastAPI Control Plane & Operations Center web console |
 | `worker` | Internal | Kafka consumer + Playwright multi-engine runner |
 | `postgres` | 5432 | Relational database (Tasks, Schedules, Audit Logs) |
-| `redis` | 6379 | Reliability store, rate limiter, and distributed locks |
+| `redis` | 6379 | Reliability store, rate limiter, distributed locks, control channel (`ba:control:*`) and live hub (`ba:live:*`). Compose maps it to host port `16379` for host-side Redis tests. |
 | `kafka` | 9092 | Distributed task event bus (`high`, `queued`, `batch`, `dlq`) |
 | `minio` | 9000, 9001 | S3-compatible artifact storage backend. Not in the default stack: added by `docker-compose.s3.yml` (local) and present in `docker-compose.prod.yml`. Image: Chainguard's MinIO build pinned by digest, because `minio/minio` and `quay.io/minio/minio` no longer allow anonymous pulls. |
 

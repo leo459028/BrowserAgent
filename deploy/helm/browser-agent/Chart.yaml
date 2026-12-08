@@ -2,8 +2,8 @@ apiVersion: v2
 name: browser-agent
 description: Enterprise Browser Automation Agent with Session Vault, Heuristic Self-Healing, and Full Observability
 type: application
-version: 1.5.0-alpha.1
-appVersion: "1.5.0-alpha.1"
+version: 1.5.0
+appVersion: "1.5.0"
 keywords:
   - browser-automation
   - playwright

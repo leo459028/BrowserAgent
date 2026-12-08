@@ -7,7 +7,7 @@ The BrowserAgent roadmap evolves through verifiable, observable, and fully audit
 ## Completed Milestones
 
 ### v0.1 – v0.6: Foundations of Governed Browser Automation
-- Established asynchronous task lifecycle: `pending_approval` ➜ `queued` ➜ `running` ➜ `completed` / `failed`.
+- Established asynchronous task lifecycle: `pending_approval` ➜ `queued` ➜ `executing` ➜ `completed` / `review` / `failed` (plus `blocked`, `aborted`).
 - Implemented human-in-the-loop approval gates for high-risk browser workflows.
 - Introduced token bucket rate limiting, idempotency key deduplication, and distributed worker task locking.
 - Created immutable append-only audit logging and Dead Letter Queue (DLQ) task recovery.
@@ -52,18 +52,34 @@ The BrowserAgent roadmap evolves through verifiable, observable, and fully audit
 - Hardened `.env.example` with comprehensive documentation and secure defaults.
 - Complete English documentation suite aligned with OpenAI Codex for Open Source standards.
 
-### v1.5.0-alpha.1 (Current, pre-release): Governed Session Core Library (`browser_guard`, Phase 1)
+### v1.5.0-alpha.1 (pre-release): Governed Session Core Library (`browser_guard`, Phase 1)
 - New import package `src/browser_guard/`: governance as a library with no infrastructure (no database, Redis, Kafka or Docker).
 - One action gate, context-level guards that also hold for raw page navigation, live redacted event log, human control, session vault.
-- Verified by `tests/core` on Chromium, Firefox and WebKit and by `examples/governed_session_demo.py`. The platform is unchanged in this phase. The core API stays unstable until v1.5.0 (Phase 2 moves the worker onto it).
+- Verified by `tests/core` on Chromium, Firefox and WebKit and by `examples/governed_session_demo.py`. The platform was unchanged in this phase.
 - Local Docker Compose stack runs without MinIO (`ARTIFACT_BACKEND=local`); `docker-compose.s3.yml` adds MinIO from a digest-pinned Chainguard image because `minio/minio` no longer allows anonymous pulls.
+
+
+### v1.5.0 (Current): Platform on the Governed Session Core (Phase 2)
+- The worker executes every task through a `browser_guard.GovernedSession`; platform adapters live in `src/browser_agent/execution/` (event sink, artifact store, vault store, control channel, live hub, plan steps). The old `services/browser.py`, `services/self_healing.py` and `services/live_telemetry.py` were removed.
+- Step rows are written as events arrive, with measured `duration_ms` and `attempt`; each step links only its own screenshot; every core event is audited as `guard.<event type>`.
+- Deterministic failures (selector not found, navigation blocked, policy denial, invalid caller plan, vault error) end the task `failed` with no retry and no DLQ; abort and pause timeout end it `aborted`; infrastructure errors keep retry and DLQ. The worker renews its task lock while a task runs.
+- Redis control channel (`ba:control:{task_id}`) and live hub (`ba:live:{task_id}`, `ba:live:latest:{task_id}`): pause, takeover, abort and live view work with API and worker in separate containers; control routes return `503` when Redis is unreachable.
+- Caller-supplied plans in `metadata.plan` are validated at submission (`422`) and executed without fallback; `goto` URLs must pass the allowlist (`plan url not allowlisted`).
+- Allowlist semantics aligned with the core: empty denies all, `*` allows all, subdomains of a listed domain pass; `/readyz` and `/v1/ops/readiness` report `checks.allowlist` and `checks.kms`.
+- KMS providers fail closed (`KmsError`, no mock keys); real Vault Transit driver; plaintext sessions rejected; undecryptable sessions listed as `invalid`; trace artifacts restricted to operator/admin.
+- Plan: [superpowers/plans/2026-12-08-platform-on-core.md](./superpowers/plans/2026-12-08-platform-on-core.md).
+
+#### Breaking changes in v1.5.0
+- An empty `ALLOWLIST_DOMAINS` now blocks every navigation and every task domain; use `*` to allow all hosts explicitly.
+- Vault sessions created under `KMS_PROVIDER=vault`, under `aws` while AWS was unreachable, under a local key that is not exactly 32 bytes, or stored unencrypted must be re-created (they now fail to decrypt and are listed as `status: "invalid"`).
+- A failed step now fails the task (`failed`, no retry, no DLQ).
+- Steps no longer share one screenshot: each step links only the screenshot its own action produced.
 
 ---
 
-## Future Candidate Roadmap (v1.5+)
+## Future Candidate Roadmap (after v1.5.0)
 
-- **Platform on the core (Phase 2, next, v1.5.0)**: The worker executes tasks through `GovernedSession`; Redis control channel and frame sink so pause / takeover / abort / live view cross the API and worker processes; deterministic step failures stop the task; KMS providers fail closed.
-
+- **Not in v1.5.0, candidates**: new plan actions (`select`, `wait` for a selector), action-level approval in the UI, CDP screencast, re-queueing of tasks stuck in `executing`, authentication of the live-stream WebSocket.
 - **Interactive Remote Desktop WebRTC Console**: Transition from JPEG WebSocket frame streaming to ultra-low-latency bidirectional WebRTC media streams with multi-cursor collaborative drag-and-drop.
 - **Adaptive Jittered Backoff & Circuit Breaker**: Dynamic traffic-aware retry policies with automatic circuit breaking for degraded downstream websites.
 - **Locally Deployed Small VLM Agent Assistance**: Optional integration of local open-weights vision language models (e.g., Llama-Vision-11B or Qwen2-VL) executed strictly on-premises for complex spatial visual reasoning.

@@ -23,15 +23,18 @@ class KafkaBus:
         )
         self._producer.flush()
 
-    def consumer(self, group_id: str, topics: list[str]):
+    def consumer(self, group_id: str, topics: list[str], max_poll_interval_ms: int | None = None):
         from confluent_kafka import Consumer
 
-        c = Consumer({
+        config = {
             "bootstrap.servers": self.bootstrap_servers,
             "group.id": group_id,
             "auto.offset.reset": "earliest",
             "enable.auto.commit": False,
-        })
+        }
+        if max_poll_interval_ms:
+            config["max.poll.interval.ms"] = int(max_poll_interval_ms)
+        c = Consumer(config)
         c.subscribe(topics)
         return c
 
@@ -39,7 +42,7 @@ class NullBus:
     def publish(self, topic: str, key: str, payload: dict) -> None:
         logger.info("null-bus publish", extra={"topic": topic, "key": key, "payload": payload})
 
-    def consumer(self, group_id: str, topics: list[str]):
+    def consumer(self, group_id: str, topics: list[str], max_poll_interval_ms: int | None = None):
         raise RuntimeError("NullBus does not support consuming")
 
 def get_bus(bootstrap_servers: str | None):

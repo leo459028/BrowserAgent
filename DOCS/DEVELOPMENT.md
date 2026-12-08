@@ -21,9 +21,9 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (44 Modules, 226 Tests Passing)
+## Test Suite Catalog (59 Modules, 336 Tests)
 
-The project includes 44 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`) covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
+The project includes 59 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`, 15 platform-on-core modules under `tests/platform/`). Without `TEST_REDIS_URL` the 10 Redis tests are skipped (326 run). covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
@@ -45,13 +45,13 @@ The project includes 44 test modules (30 platform modules under `tests/`, 14 `br
 | `tests/test_v12_video_artifact.py` | Full-motion WebM browser screen video recording, artifact persistence, and video streaming endpoints. |
 | `tests/test_v12_otlp_exporter.py` | Background asynchronous Batch Span Exporter, queue overflow protection, payload formatting, and metrics. |
 | `tests/test_v12_apis.py` | Scheduled Tasks CRUD/Trigger, Session Vault query/revoke, Video streaming, and Kubernetes/OTLP readiness checks. |
-| `tests/test_v13_features.py` | KMS envelope encryption (Local/AWS/Vault), AES-256-GCM tenant AAD isolation, master key rotation, heuristic selector self-healing cascade, multi-priority queue routing (`high`/`queued`/`batch`), WebSocket live streaming, online task abort, and OIDC PKCE Code Flow SSO. |
-| `tests/test_v14_features.py` | Cross-browser matrix dispatch (`chromium`, `firefox`, `webkit`), bidirectional remote takeover (HITL pause, click/type injection, resume, audit tracking), Zero-Trust Dynamic DLP blur masking and token redaction, multi-cluster scheduling federation heartbeats, leader election, failover, and v1.4 API RBAC gates. |
+| `tests/test_v13_features.py` | KMS envelope encryption (Local, AWS through an injected client, Vault through an injected transport), AES-256-GCM tenant AAD isolation, plaintext sessions rejected, multi-priority queue routing (`high`/`queued`/`batch`), live streaming and abort through `MemoryLiveHub` / `MemoryControlChannel`, and OIDC PKCE Code Flow SSO. Self-healing moved to `tests/core/test_healing.py`. |
+| `tests/test_v14_features.py` | Cross-browser matrix dispatch (`chromium`, `firefox`, `webkit`), bidirectional remote takeover (HITL pause, click/type injection, resume, audit tracking) through the control channel, Zero-Trust Dynamic DLP token redaction (page masking is tested in `tests/core`), multi-cluster scheduling federation heartbeats, leader election, failover, and v1.4 API RBAC gates. |
 | `tests/test_v14_playwright_e2e.py` | Real headless Chromium browser end-to-end verification of `/operations` page rendering, v1.4 badges, engine selection, HITL interaction controls, and screenshot artifact generation (`tests/artifacts/v14_operations_playwright_test.png`). |
 
 ---
 
-## `browser_guard` Core Library Tests (`tests/core`, 121 Tests)
+## `browser_guard` Core Library Tests (`tests/core`, 126 Tests)
 
 The core tests drive real headless browsers against HTML fixtures (`tests/core/fixtures/`) served by a local dual-stack HTTP server started by the test session; they need no Docker and no external network. The site has two host names for one server, `localhost` (allowed) and `127.0.0.1` (blocked), and records every request so tests can prove that nothing reached the blocked host.
 
@@ -88,6 +88,40 @@ python examples/governed_session_demo.py
 | `tests/core/test_tracing.py` | One OpenTelemetry span per action without arguments; no-op without `opentelemetry`. |
 | `tests/core/test_demo.py` | `examples/governed_session_demo.py` runs with no infrastructure and writes the expected event log without the demo password. |
 
+## Platform-on-Core Tests (`tests/platform`, 107 Tests)
+
+These tests run the real `TaskRunner`, event sink and adapters against a SQLite database (`tests/platform/conftest.py`: `StaticPool`, UUID compiled as `CHAR(32)`, ARRAY as JSON) and the same local HTTP site as `tests/core` (real Chromium, Firefox for the engine test). No Docker is needed except for the Redis module.
+
+```bash
+pytest tests/platform -q
+
+# Redis control channel and live hub, including the cross-process test
+# (host side, against the Compose Redis published on port 16379):
+$env:TEST_REDIS_URL = "redis://localhost:16379/0"; pytest tests/platform/test_control_live_redis.py -q
+# Inside the api container TEST_REDIS_URL=redis://redis:6379/0 is already set:
+docker compose exec -T api pytest tests/platform -q
+```
+
+| Module | Coverage |
+| :--- | :--- |
+| `tests/platform/test_plan_steps.py` | Plan action → core `ActionRequest` kind mapping, unknown actions, `validate_caller_plan` reports every error, `StepTracker`. |
+| `tests/platform/test_event_sink.py` | Step rows updated live, failed / denied / blocked steps, screenshot linked to its own step only, trace stored unredacted, `storage_state` writes no artifact row, resume and human actions collected, healed step, database errors propagate, `latest_attempt_steps`, async artifact store. |
+| `tests/platform/test_vault_adapter.py` | Save / load round trip and row shape, newest session wins, sessions written by the old platform code still load, revoked not found, other tenant cannot load, unencrypted legacy artifact rejected. |
+| `tests/platform/test_task_runner.py` | Multi-step plan with real per-step durations, `executing` committed before the browser starts, click leaving the allowlist blocked, revoked `use_session` never starts a browser, configured self-healing threshold, Firefox task, latest attempt shown, abort before start, control channel cleared, operator pause / click / resume recorded. |
+| `tests/platform/test_failure_classes.py` | Failed step fails the task, blocked `goto`, revoked session, pause timeout aborts, browser death and audit sink failure are infrastructure, second attempt adds rows, deterministic failure not retried or sent to the DLQ, attempt numbers, lock extension and ownership, consumer `max_poll_interval`. |
+| `tests/platform/test_control_live_memory.py` | In-process control channel and live hub: ordering, cross-thread wake-up, zero timeout, clear, frame payload keys, paused frame labelled `human_takeover`, latest frame first. |
+| `tests/platform/test_control_live_redis.py` | The same cases against Redis, plus command key expiry, unreachable Redis raises `ControlUnavailable`, and the **cross-process test**: a pause sent from the test process reaches a `GovernedSession` running in a child process (`tests/platform/redis_session_child.py`). Skipped unless `TEST_REDIS_URL` is set. |
+| `tests/platform/test_control_routes.py` | Pause / interact / resume / abort enqueue commands in order, live-frame, WebSocket frames and close on `aborted`, `503` when the channel is down, WebSocket close when the hub is down. |
+| `tests/platform/test_caller_plans.py` | Valid caller plan stored and marked `source: caller`, invalid plan `422` with nothing written, empty plan `422`, plan `goto` outside the allowlist blocks the task, forged planner metadata dropped, matrix and schedule routes reject invalid plans, worker runs the caller plan and never falls back. |
+| `tests/platform/test_allowlist.py` | Subdomains allowed, `*` allows all, empty blocks all, `/readyz` `checks.allowlist`, a task with an empty allowlist fails at its first `goto`. |
+| `tests/platform/test_kms_fail_closed.py` | Exact 32-byte local key, AWS failures raise and round trip uses the client, Vault Transit calls and round trip, empty token / HTTP error raise, no mock key strings, status `unavailable` instead of raising, plaintext session rejected, `/readyz` `checks.kms`, sessions listed as `invalid`, trace download needs operator or admin. |
+| `tests/platform/test_operations_live_ui.py` | Real Chromium against the rendered `/operations` page with a stand-in WebSocket: a live frame with `paused: true` enables **Resume Automation** and shows `PAUSED (HITL)`; `paused: false` returns to `AUTO`. |
+| `tests/platform/test_final_review_fixes.py` | A DLQ replay clears a stale control command; the live stream unsubscribes when the viewer disconnects (real uvicorn server); a task without sessions runs with a wrong-length local key. |
+| `tests/platform/test_publish_after_commit.py` | Approve, DLQ replay and bulk replay publish only after the `queued` status is committed (the fake bus reads the task through its own connection, as the worker does); a failed approve publish returns the task to `pending_approval` with `task.queue_publish_failed`. |
+| `tests/platform/test_schedule_toggle_roles.py` | An operator pauses and resumes a schedule (`PATCH {is_active}`); an operator changing name, cron, policy or template gets `403`; creator and admin still edit; approver gets `403`. |
+
+Helpers: `tests/platform/runner_helpers.py` (settings, run, plan injection, loaders), `tests/platform/control_live_cases.py` (cases shared by the memory and Redis modules).
+
 ### Using the library
 
 ```python
@@ -118,7 +152,7 @@ docker compose exec -T api pytest -q
 
 Docker Compose spins up:
 - **PostgreSQL**: System of record for tasks, schedules, and audit trails.
-- **Redis**: Reliability backend, rate limiting, and distributed leasing locks.
+- **Redis**: Reliability backend, rate limiting, distributed leasing locks, control channel and live hub (published on host port `16379` for host-side Redis tests; the `api` container has `TEST_REDIS_URL=redis://redis:6379/0`).
 - **Kafka**: Multi-priority event streaming bus (`high`, `queued`, `batch`, `dlq`).
 - **Artifacts**: a shared `artifacts` volume (`ARTIFACT_BACKEND=local`). For the S3 backend add MinIO with `docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build`.
 - **API**: FastAPI Control plane and Operations Center at `http://localhost:8000/operations`.

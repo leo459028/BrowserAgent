@@ -9,14 +9,14 @@ BrowserAgent provides comprehensive observability across the lifecycle of browse
 | Endpoint | Access Level | Description |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public | Liveness probe verifying the API process is alive. |
-| `GET /readyz` | Public | Database readiness probe verifying relational store connectivity. |
+| `GET /readyz` | Public | Database readiness probe plus configuration checks: `checks.allowlist`, `checks.kms`; status `ready` or `degraded` with `warnings`. |
 | `GET /v1/ops/readiness` | Operator / Admin | Comprehensive readiness diagnostic covering PostgreSQL, Kafka, Redis, S3, OIDC, and OTLP. |
 | `GET /v1/ops/alerts` | Operator / Admin | Real-time evaluation of 7 operational reliability rules. |
-| `GET /v1/ops/kms/status` | Operator / Admin | Reports Session Vault KMS envelope encryption status and round-trip benchmark latencies. |
+| `GET /v1/ops/kms/status` | Operator / Admin | Real data-key round trip against the configured KMS provider: `status` `active` or `unavailable` (with `error`); never a 500. |
 | `GET /v1/ops/queues` | Operator / Admin | Real-time queue depths across priority topics (`high`, `queued`, `batch`) and worker pool bindings. |
 | `GET /v1/ops/dlp/status` | Operator / Admin | Active Zero-Trust DLP status, regex rule catalogs, and masking policies. |
 | `GET /v1/ops/federation/nodes` | Operator / Admin | Multi-cluster federation topology, node heartbeats, and leader lease status. |
-| `POST /v1/ops/federation/heartbeat` | Public / Internal | Periodic node heartbeat registration and active schedule counters. |
+| `POST /v1/ops/federation/heartbeat` | Operator / Admin | Periodic node heartbeat registration and active schedule counters. |
 | `POST /v1/ops/federation/re-election` | Admin | Manually triggers leadership re-election for disaster recovery drills. |
 | `POST /v1/tasks/{id}/pause` | Operator / Admin | Suspends autonomous execution and switches to interactive HITL mode. |
 | `POST /v1/tasks/{id}/interact` | Operator / Admin | Injects mouse click, text type, or key press actions into the live browser instance. |
@@ -26,9 +26,9 @@ BrowserAgent provides comprehensive observability across the lifecycle of browse
 | `GET /v1/ops/traces/{trace_id}` | Operator / Admin | End-to-end distributed trace inspector returning hierarchical span call graphs. |
 | `GET /v1/ops/otlp/status` | Operator / Admin | Reports OpenTelemetry OTLP Batch Span Exporter telemetry metrics. |
 | `POST /v1/ops/otlp/flush` | Admin | Immediately flushes all buffered trace spans to external OTLP collectors. |
-| `POST /v1/ops/alerts/test-dispatch` | Admin | Dispatches an immediate test alert to Slack/Discord webhooks. |
-| `WS /v1/tasks/{task_id}/live-stream` | Authenticated | Low-latency JPEG frame broadcasting via WebSockets at 2 FPS. |
-| `GET /v1/sessions/{session_name}/validate`| Operator / Admin | Performs cryptographic decryption round-trip verifying stored credential integrity. |
+| `POST /v1/ops/alerts/test-dispatch` | Operator / Admin | Dispatches an immediate test alert to Slack/Discord webhooks. |
+| `WS /v1/tasks/{task_id}/live-stream` | **Not authenticated** (open item) | JPEG frames from the worker's session: one per action, one per second while paused. |
+| `POST /v1/sessions/{session_name}/validate`| Operator / Admin | Performs cryptographic decryption round-trip verifying stored credential integrity. |
 | `GET /metrics` | Operator / Admin | Prometheus-formatted metrics scrape endpoint. |
 
 ---
@@ -54,33 +54,38 @@ Exposed via `GET /metrics`:
 Monitored in real time via `GET /v1/ops/queues`:
 - **Queue Depths**: Live monitoring of unconsumed backlogs across `agent.tasks.high`, `agent.tasks.queued`, and `agent.tasks.batch`.
 - **Traffic Routing Counters**: Cumulative counts for `high_priority_routed`, `normal_priority_routed`, and `batch_priority_routed`.
-- **Worker Pool Subscriptions**: Active worker pool identifier (`WORKER_POOL_NAME`) and list of subscribed Kafka topics.
+- **Worker Pool Subscriptions**: Active worker pool identifier (`WORKER_POOL`) and list of subscribed Kafka topics.
 
 ---
 
+## Per-Step Spans and the `guard.*` Audit Trail (v1.5.0)
+
+- **Per-step spans**: for every plan step the worker's event sink records a span `browser.step:<action>` (service `browser-agent-worker`) in the task's trace, with the **measured** `duration_ms` of the action, status `ok` or `error`, and attributes `task_id`, `step_no`, `action_type`, `target`, `attempt`, `self_healed`. The step row's `output_data.span_id` is the span id. Durations come from the core's per-action timing (on Windows the clock resolution is ~15.6 ms, so very short actions may show 0 or 15–16 ms).
+- **`guard.*` audit trail**: every `browser_guard` session event is written to `audit_logs` as `guard.<event type>` (e.g., `guard.action.requested`, `guard.action.completed`, `guard.action.failed`, `guard.navigation.blocked`, `guard.control.paused`, `guard.human.action`, `guard.session.ended`) with the redacted payload, gapless `seq`, `session_id`, `attempt`, `correlation_id` and `step_no`. If the audit store cannot be written, the action does not run (`AuditUnavailable`, an infrastructure error that is retried).
+
 ## Live Stream & Takeover Telemetry
 
-- **Broadcast Queue Depth**: `LiveTelemetryService` tracks active frame queues and connected viewer counts.
-- **Asynchronous Transmission**: Broadcasts Base64 JPEG frames at 2 FPS over WebSockets without blocking the main Playwright automation loop.
-- **Lifecycle Events**: Broadcasts `step_started`, `self_healed`, `task_finished`, and `aborted` events in real time.
+- **Frames**: the session's frame sink publishes a JPEG frame after every action and once per second while paused (`paused: true`, `action: "human_takeover"`). With `RELIABILITY_STORE=redis` frames go to the pub/sub channel `ba:live:{task_id}` and the latest one to `ba:live:latest:{task_id}` (600 s), so the API container serves them to `WS /v1/tasks/{id}/live-stream` and `GET /v1/tasks/{id}/live-frame`.
+- **Events**: the API publishes `takeover_state` (pause / resume) and `aborted` events on the same channel.
+- A failed frame publish is logged by the worker and never fails the task.
 
 ---
 
 ## Selector Self-Healing Telemetry
 
 - **Self-Healing Flag**: Tasks and steps recovering via the 3-tier fallback cascade are marked with `self_healed: true`.
-- **Audit Trails**: Generates structured `task.self_healed` audit events detailing the original failed selector, the recovered selector, the strategy used (`semantic_attribute`, `text_match`, `dom_structure`), and confidence score.
-- **Operations Console Badge**: Visualized with a green `Self-Healed ✓` badge in the Visual Step Replay view.
+- **Audit Trails**: Each heal is recorded as `guard.action.healed` (bound to its step); on completion the runner writes `task.self_healed` with `healed_count` and `healed_steps`. Threshold: `SELF_HEALING_THRESHOLD` (default 0.65).
+- **Operations Console Badge**: Visualized with a `⚡ Healed` badge on the step tab and `⚡ Self-Healed` in the step viewer.
 
 ---
 
 ## KMS Envelope Encryption Health
 
-Exposed via `GET /v1/ops/kms/status`:
-- Operational health (`healthy` / `degraded`).
-- Active KMS driver (`local`, `aws`, `vault`).
-- Key Encryption Key (KEK) identifier and algorithm (`AES-256-GCM`).
-- Real-time encryption/decryption round-trip benchmark latency (`roundtrip_ms`).
+Exposed via `GET /v1/ops/kms/status` (a real generate-then-decrypt data-key round trip):
+- `status`: `active` or `unavailable`; `error` carries the provider error text when unavailable.
+- Active KMS driver (`local`, `aws`, `vault`) and `key_id`.
+- Driver details: `algorithm` / `key_length_bits` (local), `region` (aws), `vault_addr` (vault).
+- `/readyz` adds `checks.kms` without any network call (local key length; aws/vault point here).
 
 ---
 
@@ -101,7 +106,7 @@ Exposed via `GET /v1/ops/kms/status`:
 
 The `OtlpBatchSpanExporter` continuously exports trace telemetry:
 - **Protocol**: Standard OTLP HTTP/JSON format (`POST /v1/traces`), fully compatible with Jaeger, Grafana Tempo, Datadog Agent, and OpenTelemetry Collector.
-- **Asynchronous Batching**: Enqueues spans in memory and flushes in batches upon reaching `OTEL_BATCH_SIZE` (default: 50) or flush timeout.
+- **Asynchronous Batching**: Enqueues spans in memory and flushes in batches upon reaching the exporter batch size (50 spans, not configurable by environment) or flush timeout.
 - **Queue Overflow Protection**: Ring buffer ceiling (default: 2,000 spans). If the downstream APM collector becomes unreachable, excess spans are safely dropped to prevent memory leaks or process crashes.
 - **Management API**: Query status via `GET /v1/ops/otlp/status` or force immediate evacuation with `POST /v1/ops/otlp/flush`.
 
@@ -137,11 +142,11 @@ Endpoints `GET /v1/tasks/{task_id}/replay` and `GET /v1/tasks/{task_id}/video` p
 
 ## Human-in-the-Loop (HITL) Observability
 
-- **State Badges**: Real-time status indicator (`AUTOMATED`, `PAUSED (TAKEOVER)`, `RESUMED`).
+- **State Badges**: Takeover pill `AUTO` / `PAUSED (HITL)`; live pill `STANDBY` while no task is executing, `ABORTED` after an abort.
 - **Intervention Auditing**:
   - `task.human_intervened = True` marks tasks requiring human assistance.
   - Audit logs record operator email, pause reason, pause timestamp, resume timestamp, and total intervention duration (`duration_seconds`).
-  - Every individual mouse click (coordinates X, Y) or keystroke is audited as `task.interacted`.
+  - Every individual mouse click (coordinates X, Y), typed text (as `[SECRET]` plus length) or key press is audited as `guard.human.action`.
 
 ---
 
@@ -157,6 +162,6 @@ Endpoints `GET /v1/tasks/{task_id}/replay` and `GET /v1/tasks/{task_id}/video` p
 
 ## Zero-Trust DLP & Federation Observability
 
-- **DLP Status**: `GET /v1/ops/dlp/status` reports active regex filters, CSS blur status, and redaction counts.
-- **DLP Task Flag**: Persisted with `task.dlp_masked = True` and highlighted with the `DLP Shield: Active` badge.
+- **DLP Status**: `GET /v1/ops/dlp/status` reports active regex filters and CSS blur status. Its `masked_elements_count` is not driven by task execution (known limit).
+- **DLP Task Flag**: Persisted with `task.dlp_masked = True` and `metadata.dlp` (`enabled`, `mask: "context_init_script"`, `mask_selectors_count`, `redact_tokens`).
 - **Cluster Topology**: `GET /v1/ops/federation/nodes` monitors node heartbeats, active schedule distributions, and leader lease expirations across geographic regions.

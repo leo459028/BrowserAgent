@@ -1,6 +1,99 @@
-# Automated & End-to-End Test Report (v1.5.0-alpha.1)
+# Automated & End-to-End Test Report (v1.5.0)
 
-*Last Updated: 2026-12-08 (pre-release v1.5.0-alpha.1: v1.4.2 platform + `browser_guard` core library, Phase 1)*
+*Last Updated: 2026-12-08 (v1.5.0: the platform runs on the `browser_guard` core, Phase 2)*
+
+---
+
+## v1.5.0 — Platform on `browser_guard` — 2026-12-08
+
+Branch `feat/platform-on-core`, plan `DOCS/superpowers/plans/2026-12-08-platform-on-core.md` (13 tasks). Host: Windows 10 Pro, Python 3.11.9, Playwright 1.62.0. Container: Linux, Python 3.12.16, Chromium/Firefox/WebKit in the image. All results below were run on 2026-12-08; nothing here is projected.
+
+### 1. Host gates (commit `ba5fe73`)
+
+| Command | Result |
+| :--- | :--- |
+| `pytest -q` | `312 passed, 10 skipped, 4 warnings in 304.88s (0:05:04)` (the 10 skipped are `tests/platform/test_control_live_redis.py`, which need `TEST_REDIS_URL`) |
+| `python -m compileall src tests worker alembic` | exit 0 |
+| `git diff --check` | no output, exit 0 |
+
+With `TEST_REDIS_URL=redis://localhost:16379/0` (Compose Redis) the Redis module ran on the host during Task 7: `pytest tests/platform/test_control_live_memory.py tests/platform/test_control_live_redis.py -q` → `17 passed in 16.53s`.
+
+### 2. Docker Compose (commit `ba5fe73`)
+
+| Command | Result |
+| :--- | :--- |
+| `docker compose up -d --build` | exit 0; `api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper` running |
+| `GET /readyz` | `{"status":"ready","checks":{"allowlist":{"ready":true,"domains_count":2,"allow_all":false},"kms":{"ready":true,"provider":"local","message":"local key-encryption key is 32 bytes"}},"warnings":[]}` |
+| OpenAPI `info.version` | `1.5.0` |
+| `docker compose exec -T api pytest -q` (includes the Redis tests through `TEST_REDIS_URL`) | `322 passed, 2 warnings in 253.31s (0:04:13)` |
+
+An earlier container run on the image built before the UI fix (`4986ac9` code) gave `321 passed, 2 warnings in 267.79s (0:04:27)`.
+
+### 3. `/operations` walkthrough (API and worker in separate containers)
+
+Driven in the desktop app's browser pane against `http://localhost:8000/operations`; tasks with caller plans were created through the API (the UI has no caller-plan form) and approved, paused, resumed and aborted with the UI buttons unless noted.
+
+| # | Item | Observed |
+| :--- | :--- | :--- |
+| 1 | `/operations` loads | No console errors; all initial requests `200`. |
+| 2 | Five-step caller plan, approval | Task created `pending_approval`; **Approve selected** `disabled` before selection, enabled after selecting the task; approved. Planner panel: Source `caller`, Validation `pass`, Fallback `not used`. First attempts failed on the plan itself: example.com no longer has an `h1` (`TimeoutError` after the 3 s probe), and `p` matches six elements (strict-mode `Error`); the guide now targets `p[lang="en"]`. |
+| 3 | Live view, pause, takeover, resume | Status `executing`; frames arrived (`Step: 1 (goto)`). **Pause & Take Over (HITL)** → pill `PAUSED (HITL)`, `Step: 3 (human_takeover)`, frames every second. Click on the frame and **Send Keys** (`hello`) reached the worker (`guard.human.action` ×2, typed text `[SECRET]`). **Found:** **Resume Automation** stayed disabled — the page enabled it only on a `takeover_state` message, which reaches only a socket open at that moment, and the page restarts its socket on every refresh. Fixed in `ba5fe73` (frames carry `paused`; test `tests/platform/test_operations_live_ui.py`). After the fix: Resume enabled, pill `AUTO`, task `completed`; audit `guard.control.paused`, `guard.human.action` ×2, `guard.control.resumed`, `task.resumed_from_hitl`, `task.human_intervened`, `task.completed`. A pause pressed during the plan's last step is never applied (commands are read between steps). |
+| 4 | Abort | Plan of `goto` + 10 × `wait 3000`; **Abort** while executing → alert "Abort signal dispatched…"; task `aborted` after step 5, steps 6–11 stay `created`, `metadata.abort_reason` `Aborted by operator@example.com`. |
+| 5 | Visual Step Replay | Five step tabs; durations 268.989 / 8006.032 / 4.652 / 52.006 / 8007.652 ms; one screenshot, on step 4 only; step 3 value = the extracted English paragraph; WebM video plays (`readyState` 4, `currentTime` advanced). **Trace Inspector** **Lookup** on trace `d380a6ee…`: `browser.step:goto`, `wait`, `extract_text`, `screenshot`, `wait`. |
+| 6 | Failed step | Click on `#does-not-exist` → `failed` within seconds (3 s healing probe), step 2 `failed`, step 3 `created`; `metadata.error.type` `TimeoutError`, `step_no` 2; `metadata.reliability.attempt` 1; not listed by `GET /v1/dlq/tasks`. |
+| 7 | Invalid plan | `POST /v1/tasks` with `[{"action":"goto"}]` → `422` `{"detail":{"message":"invalid plan","errors":[{"step_no":1,"action":"goto","message":"goto requires url"}]}}`. |
+| 8 | Session Vault | `save_session_as=manual-demo` → `completed`; `GET /v1/sessions` lists it `valid` (KMS `local`); `POST /v1/sessions/manual-demo/validate` → `valid: true`; `use_session` task `completed`; **Revoke** in the UI → `REVOKED`; a third `use_session` task → `failed`, `VaultError` "no stored session named 'manual-demo' in this scope", no browser step ran. **Found (pre-existing):** the first attempt of the third task stayed `queued`: consumer lag 0, task audit ends at `task.queued` — the approve route publishes to Kafka before its transaction commits, and the worker skipped the task as not yet `queued`. Re-created, it ran as above. Documented in `DOCS/RUNBOOK.md`; not fixed here. |
+| 9 | Regression | **Register built-in skills** `200`; **Run Now** `200`; **Evaluate Due** "2 tasks dispatched, 6 skipped"; **Test Dispatch** `200`; **Refresh DLQ**, queues, DLP, federation, sessions, metrics `200`. Scenarios: Normal, `Planner fallback` (fallback used), `SkillHub resolved`, `SkillHub missing` → `completed`; `Blocked domain task` → `blocked` (`domain not allowlisted`). **Fan-out Matrix** → 3 tasks; Chromium, Firefox, WebKit `COMPLETED` / `PASS` / 100 in the matrix table. **Found (pre-existing, also on `main`):** the schedule **Pause** / **Resume** button sends `operator`; `PATCH /v1/scheduled-tasks/{id}` requires `creator`/`admin` → `403 insufficient role`. **Create Schedule** needs its name and cron fields filled. |
+| 10 | Smoke script (`DOCS/manual_test.md`) | Ran to `v1.5.0 Verification Completed Successfully!` (readiness, KMS `active`, DLP, federation, invalid plan `422`, caller-plan task with screenshot on step 3 only, control channel pause/resume, matrix of 3). |
+
+### 4. Test catalog
+
+325 tests in 57 modules after the fix pass (322 in 56 at `ba5fe73`): 126 core tests (`tests/core/`, 14 modules, three engines), 96 platform-on-core tests (`tests/platform/`, 13 modules: final review fixes 3, allowlist 6, caller plans 8, control/live memory 7, control/live Redis 10, control routes 5, event sink 12, failure classes 12, KMS fail closed 11, operations live UI 1, plan steps 5, task runner 10, vault adapter 6), and the platform modules under `tests/`.
+
+Deleted or rewritten tests, with the reason:
+
+| Test | Change | Reason |
+| :--- | :--- | :--- |
+| `test_v13_features.py::test_heuristic_self_healing_fallback_cascade`, `::test_heuristic_self_healing_dom_feature_matching` | deleted | `services/self_healing.py` removed; healing is `browser_guard.healing`, covered by `tests/core/test_healing.py`. |
+| `test_v14_features.py::test_zero_trust_dlp_page_masking` (and its FakePage/FakeLocator) | deleted | `dlp.mask_page` removed; masking is context-level in the core (`tests/core/test_guards.py`). |
+| `test_v13_features.py::test_live_telemetry_broadcaster_publish_and_abort`, `::test_task_abort_api_and_broadcaster_event`, `test_v14_features.py::test_remote_takeover_broadcaster_pause_action_and_resume` | retargeted | `services/live_telemetry.py` removed; frames go through `MemoryLiveHub`, commands through `MemoryControlChannel`. |
+| `test_v13_features.py::test_plaintext_session_backward_compatibility` | replaced by `test_plaintext_session_is_rejected` | KMS fails closed: unencrypted sessions are rejected. |
+| `test_v13_features.py::test_kms_providers_status_and_mock_capabilities` | rewritten | No mock fallback keys; AWS and Vault use an injected `client` / `post`. |
+| `test_v13_features.py::test_helm_chart_files_structure` | version set extended | Accepts `1.5.0`. |
+| `test_worker_runner.py`, `test_v06_reliability.py` fakes | signature | `run_task(..., attempt=1)`. |
+
+### 4a. Final whole-branch review and fix pass
+
+A fresh reviewer (separate context) read `0fb6564..5f6ea9d` against the plan and spec. No Critical findings. Three Important findings were reproduced by tests that failed first, then fixed (`tests/platform/test_final_review_fixes.py`):
+
+- A stale Pause/Abort left in the control channel reached a later DLQ replay → `POST /v1/dlq/tasks/{id}/replay` now clears the channel.
+- A live-stream viewer that disconnected while no frame flowed was never unsubscribed (a Redis pubsub connection and a thread per viewer) → the WebSocket now watches for the disconnect (test against a real uvicorn server).
+- A wrong-length local KMS key failed every task → the vault is built only for tasks with `use_session` / `save_session_as`.
+
+After the fixes: `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` → `325 passed, 5 warnings in 340.31s (0:05:40)`.
+
+### 5. Known limits
+
+- A worker that dies mid-task leaves the task in `executing`; nothing re-queues it.
+- A retry after an infrastructure error replays the plan from its first step.
+- `WS /v1/tasks/{id}/live-stream` has no authentication (open item in `DOCS/SECURITY_AND_POLICY.md`).
+- The Vault KMS provider is tested against a stubbed transport only (no real Vault server in these runs).
+- `masked_elements_count` in `GET /v1/ops/dlp/status` is not driven by task execution.
+- Control commands are applied between steps: a pause or abort waits for the running step, and one sent during the last step is never applied.
+- Pre-existing, found in the walkthrough and fixed afterwards (section 6): approve and DLQ replay published before commit (a task could stay `queued`); the schedule Pause/Resume button got `403`.
+- Timing on Windows: `time.monotonic` ticks about every 15.6 ms; one test allows 20 ms below a 300 ms wait. Under heavy concurrent load (two full suites at once) some Playwright tests time out (`Page.goto` 1000 ms, `net::ERR_FAILED`) and `test_failure_classes.py::test_second_attempt_adds_rows_and_api_shows_the_latest` failed once; each passes alone and the sequential full runs above are clean.
+
+### 6. Fixes for the two pre-existing bugs (commit `bf18c29`)
+
+- **Approve / DLQ replay published before commit.** `commit_then_publish` (`services/tasks.py`) commits the `queued` status first; a publish failure restores the previous status with `task.queue_publish_failed` and returns `503`. Reproduced by `tests/platform/test_publish_after_commit.py` (a fake bus reads the task through its own SQLite connection at publish time: before the fix it read `pending_approval` / `failed`).
+- **Schedule Pause / Resume `403`.** `PATCH /v1/scheduled-tasks/{id}` now accepts `operator` for `is_active` only. Reproduced by `tests/platform/test_schedule_toggle_roles.py`.
+
+| Check | Result |
+| :--- | :--- |
+| `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` | `336 passed, 5 warnings in 372.74s (0:06:12)` |
+| `python -m compileall src tests worker alembic`, `git diff --check` | exit 0, no output |
+| `docker compose up -d --build`, then 12 tasks created and approved back to back through the API | all 12 `completed` within 53 s; none left `queued` |
+| `/operations` → **Scheduled Tasks** → **Pause**, then **Resume** (sent as `operator`) | `PATCH` `200` both times; button label `Pause` → `Resume` → `Pause`, `is_active` `true` → `false` → `true` |
 
 ---
 

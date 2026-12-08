@@ -308,6 +308,24 @@ These came out of an independent builder review and were decided by the owner.
 1. **Existing vault sessions: breaking change, no legacy path.** Sessions encrypted under the hard-coded mock keys (any `KMS_PROVIDER=vault` deployment, or `aws` when AWS was unreachable) or under a local key that is not exactly 32 bytes cannot be decrypted after section 8.8 is applied, and are re-created by logging in again. The mock keys are deleted from the code. Required with the change: a readiness check that fails on a local key of the wrong length, `GET /v1/sessions` showing undecryptable sessions as invalid rather than erroring, a release-note entry, and a `DOCS/RUNBOOK.md` step for re-creating sessions.
 2. **Plans must not carry credentials.** Logins are done by human takeover and reused through the Session Vault. No secret-reference syntax is added to plan steps. `DOCS/SECURITY_AND_POLICY.md`, `DOCS/API.md` and `DOCS/manual_test.md` state the rule, and that plan contents are stored and displayed in plaintext.
 
+## 17. Phase 2 planning decisions (2026-12-08)
+
+The owner approved the Phase 2 scope and its four stages (execution on the core, cross-process control, contract changes, documentation and acceptance). The items below were decided by the plan's author while reading the platform code. All are **[call]**. The plan is `DOCS/superpowers/plans/2026-12-08-platform-on-core.md`.
+
+1. **Event mapping.** Every core event becomes one `audit_logs` row with action `guard.<event type>`, except `artifact.written`, which keeps the existing action `task.artifact_written`. The summary audits the platform writes today (`task.self_healed`, `task.human_intervened`, `task.aborted`, `task.evaluated`, `task.completed`, `task.review_required`, `task.failed`) are kept.
+2. **Screenshots per step.** A step links only the screenshot its own action produced. Steps no longer share one screenshot; a step without one shows none.
+3. **Attempts.** Each attempt inserts its own `task_steps` rows, marked with `output_data.attempt`. Task Detail and Visual Step Replay show the latest attempt; the replay timeline shows all of them.
+4. **Status is committed when execution starts**, so `executing` is visible while a task runs. A worker that dies mid-task leaves the task in `executing`; recovering such tasks is out of scope and documented in the runbook.
+5. **Long pauses.** The worker renews its task lock while a task runs, and the Kafka consumer's `max.poll.interval.ms` is configurable (`WORKER_MAX_POLL_INTERVAL_SECONDS`, default 1800). No session-wide duration budget is set, because paused time would count against it.
+6. **Plan vocabulary is unchanged** (`goto`, `click`, `fill`, `press`, `wait`, `extract_text`, `screenshot`). A translation layer maps steps to core actions. No new plan actions in this phase.
+7. **Plan source.** A plan supplied at creation is marked `metadata.planner.source = "caller"`; a caller-supplied `metadata.planner` is discarded. The worker never replaces a caller plan with a fallback plan.
+8. **Vault failures are terminal.** A `use_session` that is missing, revoked or undecryptable fails the task before a browser starts. A failed `save_session_as` fails the task without a retry, because the plan has already run. Session artifacts stored unencrypted before v1.3 are treated as invalid, like the sessions in section 16.1.
+9. **Vault KMS provider** is implemented against the Transit engine (`datakey/plaintext` and `decrypt`). It is tested against a stubbed HTTP transport only; no real Vault server is part of the test plan, and the documentation says so.
+10. **Readiness.** An empty allowlist and a local KMS key of the wrong length are reported as failed checks with overall status `degraded`, not `not_ready`, so the API keeps serving while an operator fixes the configuration.
+11. **DLP counters.** `dlp_masked` means the mask was installed for the session. `masked_elements_count` in `GET /v1/ops/dlp/status` is no longer driven by task execution (it never crossed processes).
+12. **Live frames while paused** are published periodically, as section 8.6 states. The core published them only after an operator input; Phase 2 adds the interval to the core.
+13. **Control commands** wait in the channel for up to one hour, so an abort sent before the worker starts still applies. The worker clears the channel when a session ends.
+
 ## 15. Left to the builder
 
 - Internal module layout of `browser_guard`, class and method names beyond those shown, and the exact `ActionRequest` / `SessionEvent` field types.

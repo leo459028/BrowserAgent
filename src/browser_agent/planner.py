@@ -140,3 +140,29 @@ def _is_json_serializable(value: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return True
+
+
+CALLER_PLANNER_METADATA: dict[str, Any] = {
+    "version": PLANNER_VERSION,
+    "valid": True,
+    "source": "caller",
+    "validation_errors": [],
+    "fallback_used": False,
+    "fallback_source": None,
+}
+
+
+class PlanValidationError(ValueError):
+    """A caller-supplied plan failed validation; ``errors`` lists every problem."""
+
+    def __init__(self, errors: list[dict[str, Any]]):
+        super().__init__("invalid plan")
+        self.errors = errors
+
+
+def validate_caller_plan(plan: Any) -> list[dict[str, Any]]:
+    """Return the validated steps of a caller-supplied plan, or raise PlanValidationError."""
+    validated = validate_plan_output({"steps": plan})
+    if not validated.valid:
+        raise PlanValidationError(validated.errors)
+    return [step.as_dict() for step in validated.steps]

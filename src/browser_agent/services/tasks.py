@@ -12,6 +12,29 @@ TERMINAL_STATUSES = {"blocked", "completed", "review", "failed", "cancelled"}
 def get_task(session: Session, task_id):
     return session.get(models.Task, task_id)
 
+class QueuePublishError(RuntimeError):
+    """The task's queue message could not be published; its status was restored."""
+
+
+def commit_then_publish(session: Session, task: models.Task, publish, *, revert_status: str, actor: str | None) -> None:
+    """Commit the queued status, then publish its message.
+
+    The worker skips a task that is not yet `queued` when the message arrives (and commits the offset),
+    so the message must never go out before the commit. If publishing fails, the task returns to
+    ``revert_status`` with a `task.queue_publish_failed` audit entry and QueuePublishError is raised.
+    """
+    session.commit()
+    try:
+        publish()
+    except Exception as exc:
+        set_task_status(session, task, revert_status)
+        write_audit(session, task.tenant_id, actor, "task.queue_publish_failed", "task", str(task.id),
+                    {"error": str(exc), "reverted_to": revert_status,
+                     "correlation_id": getattr(task, "correlation_id", None)})
+        session.commit()
+        raise QueuePublishError(str(exc)) from exc
+
+
 def set_task_status(session: Session, task: models.Task, status: str, extra: dict | None = None):
     task.status = status
     task.updated_at = datetime.now(timezone.utc)
@@ -92,3 +115,19 @@ def add_step(session: Session, task: models.Task, step_no: int, action_type: str
     session.add(step)
     session.flush()
     return step
+
+
+def latest_attempt_steps(steps) -> list:
+    """The step rows of the highest attempt (output_data.attempt, default 1), ordered by step_no."""
+    rows = list(steps or [])
+    if not rows:
+        return []
+
+    def attempt_of(row) -> int:
+        try:
+            return int((getattr(row, "output_data", None) or {}).get("attempt") or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    latest = max(attempt_of(row) for row in rows)
+    return sorted((row for row in rows if attempt_of(row) == latest), key=lambda row: row.step_no)

@@ -1,20 +1,41 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
+import uuid
 from datetime import datetime, timezone
-from sqlalchemy.orm import Session
+from typing import Any
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from browser_guard import HeuristicLocatorResolver, LocalBrowserProvider, Redactor, SessionConfig
+from browser_guard.guards import DEFAULT_MASK_SELECTORS
+
 from . import models
 from .audit import write_audit
+from .config import get_settings
 from .evaluator import evaluate_execution
-from .metrics import TASK_DURATION, TASK_EXECUTED
-from .services.browser import BrowserRunner
-from .services.tasks import set_task_status, set_task_status_with_audit, add_step
-from .services.artifacts import build_artifact_store
+from .execution.artifacts import AsyncArtifactStore
+from .execution.event_sink import SqlAlchemyEventSink
+from .execution.session_run import RunOutcome, run_governed
+from .execution.steps import StepTracker
+from .execution.vault import build_session_vault
 from .llm import HeuristicPlanner
-from .planner import build_planner_metadata
+from .metrics import TASK_DURATION, TASK_EXECUTED
+from .planner import PlanValidationError, build_planner_metadata, validate_caller_plan
+from .services.artifacts import build_artifact_store
+from .services.tasks import add_step, mark_task_failed, set_task_status, set_task_status_with_audit
 from .skillhub import SkillHub
 
+_ENGINES = ("chromium", "firefox", "webkit")
+
+logger = logging.getLogger(__name__)
+
+
 class TaskRunner:
+    """Database bookkeeping around one run of a task's plan through a GovernedSession."""
+
     def __init__(
         self,
         session: Session,
@@ -24,16 +45,38 @@ class TaskRunner:
         timeout_seconds: int = 120,
         worker_actor: str = "worker",
         record_video: bool = True,
+        *,
+        session_factory=None,
+        settings=None,
+        control=None,
+        frame_sink=None,
+        attempt: int = 1,
     ):
         self.session = session
-        self.artifact_store = build_artifact_store(artifact_base_path)
-        self.browser = BrowserRunner(headless=headless, timeout_seconds=timeout_seconds, record_video=record_video)
+        self.settings = settings or get_settings()
+        self.artifact_store = build_artifact_store(artifact_base_path, self.settings)
+        self.headless = headless
+        self.timeout_seconds = timeout_seconds
+        self.record_video = record_video
         self.allowed_domains = allowed_domains
         self.planner = HeuristicPlanner()
         self.worker_actor = worker_actor
+        self.session_factory = session_factory or sessionmaker(
+            bind=session.get_bind(), autoflush=False, autocommit=False, future=True
+        )
+        self.control = control
+        self.frame_sink = frame_sink
+        self.attempt = attempt
 
-    def run(self, task: models.Task) -> dict:
-        started = time.monotonic()
+    # ----------------------------------------------------------------- planning
+
+    def _build_plan(self, task: models.Task) -> list[dict]:
+        metadata = task.metadata_ or {}
+        planner_block = metadata.get("planner") or {}
+        if planner_block.get("source") == "caller":
+            # A caller plan is executed as given; it never falls back (PlanValidationError is terminal).
+            plan = validate_caller_plan(metadata.get("plan"))
+            return self._resolve_skills(task, plan, dict(planner_block))
         plan = self.planner.plan({
             "title": task.title,
             "instructions": task.instructions,
@@ -42,352 +85,226 @@ class TaskRunner:
         })
         planner_metadata = build_planner_metadata(
             plan,
-            {
-                "title": task.title,
-                "risk_level": task.risk_level,
-                "metadata": task.metadata_,
-            },
+            {"title": task.title, "risk_level": task.risk_level, "metadata": task.metadata_},
         )
-        resolved_plan = resolve_plan_step_skills(
-            planner_metadata["plan"],
-            tenant_id=task.tenant_id,
-            skillhub=SkillHub(self.session),
-        )
-        unresolved_skills = [
-            step["skill"]["name"]
-            for step in resolved_plan
-            if not step.get("skill", {}).get("resolved")
-        ]
-        planner_metadata["plan"] = resolved_plan
-        planner_metadata["planner"]["skill_resolution"] = {
-            "unresolved": unresolved_skills,
-            "unresolved_count": len(unresolved_skills),
-        }
-        task.metadata_ = {**(task.metadata_ or {}), **planner_metadata}
         if planner_metadata["planner"]["fallback_used"]:
             write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.plan_fallback_used",
-                "task",
-                str(task.id),
-                {
-                    "validation_errors": planner_metadata["planner"]["validation_errors"],
-                    "correlation_id": task.correlation_id,
-                },
+                self.session, task.tenant_id, self.worker_actor, "task.plan_fallback_used", "task", str(task.id),
+                {"validation_errors": planner_metadata["planner"]["validation_errors"],
+                 "correlation_id": task.correlation_id},
             )
-        if unresolved_skills:
+        return self._resolve_skills(task, planner_metadata["plan"], planner_metadata["planner"])
+
+    def _resolve_skills(self, task: models.Task, plan: list[dict], planner: dict) -> list[dict]:
+        resolved_plan = resolve_plan_step_skills(plan, tenant_id=task.tenant_id, skillhub=SkillHub(self.session))
+        unresolved = [step["skill"]["name"] for step in resolved_plan if not step.get("skill", {}).get("resolved")]
+        planner = {**planner, "skill_resolution": {"unresolved": unresolved, "unresolved_count": len(unresolved)}}
+        task.metadata_ = {**(task.metadata_ or {}), "planner": planner, "plan": resolved_plan}
+        if unresolved:
             write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.skill_resolution",
-                "task",
-                str(task.id),
-                {
-                    "resolved": False,
-                    "unresolved": unresolved_skills,
-                    "correlation_id": task.correlation_id,
-                },
+                self.session, task.tenant_id, self.worker_actor, "task.skill_resolution", "task", str(task.id),
+                {"resolved": False, "unresolved": unresolved, "correlation_id": task.correlation_id},
             )
-        set_task_status_with_audit(
-            self.session,
-            task,
-            "executing",
-            action="task.execution_started",
-            actor=self.worker_actor,
+        return resolved_plan
+
+    # ----------------------------------------------------------------- session config
+
+    def _engine(self, task: models.Task) -> str:
+        return str((task.metadata_ or {}).get("browser_engine") or task.browser_engine or "chromium")
+
+    def _session_config(self, task: models.Task, sink: SqlAlchemyEventSink, store: AsyncArtifactStore) -> SessionConfig:
+        settings = self.settings
+        metadata = task.metadata_ or {}
+        dlp_enabled = bool(getattr(settings, "dlp_enabled", True))
+        mask = DEFAULT_MASK_SELECTORS if dlp_enabled and getattr(settings, "dlp_mask_passwords", True) else ()
+        resolver = (
+            HeuristicLocatorResolver(float(settings.self_healing_threshold))
+            if getattr(settings, "self_healing_enabled", True) else None
         )
-        task.started_at = datetime.now(timezone.utc)
-        self.session.add(task)
+        return SessionConfig(
+            allow_domains=sorted(self.allowed_domains),
+            session_id=str(task.id),
+            labels={"task_id": str(task.id), "tenant_id": str(task.tenant_id), "attempt": str(self.attempt)},
+            browser=LocalBrowserProvider(self._engine(task), headless=self.headless),
+            event_sink=sink,
+            artifact_store=store,
+            action_timeout_seconds=float(self.timeout_seconds),
+            record_video=bool(metadata.get("record_video", self.record_video)),
+            record_trace=bool(metadata.get("record_trace", False)),
+            resolver=resolver,
+            mask_selectors=mask,
+            redactor=Redactor(enabled=dlp_enabled and bool(getattr(settings, "dlp_redact_tokens", True))),
+            # Built only when the task uses the vault, so a KMS problem fails session tasks, not every task.
+            vault=build_session_vault(self.session_factory, self.artifact_store, settings,
+                                      tenant_id=task.tenant_id, task_id=task.id)
+            if metadata.get("use_session") or metadata.get("save_session_as") else None,
+            use_session=metadata.get("use_session") or None,
+            pause_timeout_seconds=float(getattr(settings, "remote_takeover_timeout_seconds", 300)),
+            control=self.control,
+            frame_sink=self.frame_sink,
+            max_actions=None,
+            max_duration_seconds=None,
+        )
 
-        task_steps = []
-        for i, step in enumerate(resolved_plan, start=1):
-            task_steps.append(add_step(
-                self.session,
-                task=task,
-                step_no=i,
-                action_type=step["action"],
-                instruction=f"Execute {step['action']}",
-                target=step.get("target") or step.get("url"),
-                input_data=step,
-            ))
-        self.session.flush()
+    # ----------------------------------------------------------------- run
 
-        use_session = (task.metadata_ or {}).get("use_session")
-        loaded_storage_state = None
-        if use_session:
-            from sqlalchemy import select
-            from .crypto.kms import decrypt_session_vault_payload
-            session_artifacts = (
-                self.session.execute(
-                    select(models.TaskArtifact)
-                    .join(models.Task, models.Task.id == models.TaskArtifact.task_id)
-                    .where(
-                        models.Task.tenant_id == task.tenant_id,
-                        models.TaskArtifact.artifact_type == "storage_state",
-                    )
-                    .order_by(models.TaskArtifact.created_at.desc())
-                )
-                .scalars()
-                .all()
-            )
-            for sa in session_artifacts:
-                meta = sa.metadata_ or {}
-                if meta.get("session_name") == use_session:
-                    try:
-                        c_bytes = self.artifact_store.read_bytes(sa.uri)
-                        loaded_storage_state = decrypt_session_vault_payload(
-                            c_bytes,
-                            meta,
-                            tenant_id=str(task.tenant_id),
-                        )
-                        break
-                    except Exception:
-                        pass
-
-        from .services.live_telemetry import ExecutionAbortedException
-
+    def run(self, task: models.Task) -> dict:
+        started = time.monotonic()
         try:
-            result = self.browser.execute(
-                {
-                    "id": str(task.id),
-                    "tenant_id": str(task.tenant_id),
-                    "metadata": task.metadata_,
-                },
-                self.artifact_store,
-                self.allowed_domains,
-                storage_state=loaded_storage_state,
-            )
-        except ExecutionAbortedException as abort_exc:
-            task.completed_at = datetime.now(timezone.utc)
-            set_task_status(self.session, task, "aborted")
-            task.metadata_ = {
-                **(task.metadata_ or {}),
-                "aborted": True,
-                "abort_reason": abort_exc.reason,
-            }
-            self.session.add(task)
-            write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.aborted",
-                "task",
-                str(task.id),
-                {"reason": abort_exc.reason, "correlation_id": task.correlation_id},
-            )
-            return task.metadata_
+            plan = self._build_plan(task)
+        except PlanValidationError as exc:
+            return self._failed(task, {"type": "PlanValidationError",
+                                       "message": f"invalid caller plan: {exc.errors}", "step_no": None}, started)
 
+        set_task_status_with_audit(self.session, task, "executing", action="task.execution_started",
+                                   actor=self.worker_actor, payload={"attempt": self.attempt})
+        task.started_at = datetime.now(timezone.utc)
+        metadata = dict(task.metadata_ or {})
+        metadata["reliability"] = {**(metadata.get("reliability") or {}), "attempt": self.attempt}
+        task.metadata_ = metadata
+        self.session.add(task)
+        step_ids: dict[int, uuid.UUID] = {}
+        for step_no, step in enumerate(plan, start=1):
+            row = add_step(self.session, task=task, step_no=step_no, action_type=step["action"],
+                           instruction=f"Execute {step['action']}", target=step.get("target") or step.get("url"),
+                           input_data=step)
+            row.output_data = {"attempt": self.attempt}
+            step_ids[step_no] = row.id
+        self.session.commit()
 
-        observations_by_step = {
-            observation.get("step_no"): observation
-            for observation in result.observations
-        }
-
-        trace_context = (task.metadata_ or {}).get("trace_context") or {}
-        trace_id = trace_context.get("trace_id") or task.correlation_id or "0" * 32
-        parent_span_id = trace_context.get("span_id")
-
-        artifact_records = []
-        for artifact in result.artifacts:
-            artifact_metadata = _artifact_metadata(artifact)
-            art_record = models.TaskArtifact(
-                task_id=task.id,
-                artifact_type=artifact["type"],
-                uri=artifact["uri"],
-                sha256=artifact.get("sha256"),
-                metadata_=artifact_metadata,
-            )
-            self.session.add(art_record)
-            artifact_records.append(art_record)
-            write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.artifact_written",
-                "task",
-                str(task.id),
-                {
-                    "artifact_type": artifact["type"],
-                    "uri": artifact["uri"],
-                    "sha256": artifact.get("sha256"),
-                    "content_type": artifact_metadata.get("content_type"),
-                    "size_bytes": artifact_metadata.get("size_bytes"),
-                    "backend": artifact_metadata.get("backend"),
-                    "redaction": artifact_metadata.get("redaction"),
-                    "correlation_id": task.correlation_id,
-                },
-            )
-        self.session.flush()
-
-        screenshot_id = None
-        video_id = None
-        for art in artifact_records:
-            if art.artifact_type == "screenshot" and not screenshot_id:
-                screenshot_id = str(art.id)
-            elif art.artifact_type == "video" and not video_id:
-                video_id = str(art.id)
-
-        from .tracing import generate_span_id, get_trace_buffer, Span
-        buffer = get_trace_buffer()
-
-        for step in task_steps:
-            observation = dict(observations_by_step.get(step.step_no, {}))
-            step_span_id = generate_span_id()
-            observation["span_id"] = step_span_id
-            observation["duration_ms"] = round((time.monotonic() - started) * 1000 / max(len(task_steps), 1), 1)
-            if step.action_type == "screenshot" or (step == task_steps[-1] and screenshot_id):
-                observation["screenshot_artifact_id"] = screenshot_id
-            elif screenshot_id and not observation.get("screenshot_artifact_id"):
-                observation["screenshot_artifact_id"] = screenshot_id
-
-            if result.title:
-                observation["dom_summary"] = f"Page title: {result.title} | URL: {result.final_url}"
-
-            step.output_data = observation
-            step.status = "failed" if observation.get("error") else "completed"
-            step.completed_at = datetime.now(timezone.utc)
-            self.session.add(step)
-
-            # 記錄 Step Span 至 TraceBuffer
-            buffer.record(Span(
-                name=f"browser.step:{step.action_type}",
-                trace_id=trace_id,
-                span_id=step_span_id,
-                parent_span_id=parent_span_id,
-                service="browser-agent-worker",
-                duration_ms=observation["duration_ms"],
-                status="error" if step.status == "failed" else "ok",
-                attributes={
-                    "task_id": str(task.id),
-                    "step_no": step.step_no,
-                    "action_type": step.action_type,
-                    "target": step.target,
-                    "self_healed": bool(observation.get("self_healed")),
-                },
+        tracker = StepTracker()
+        store = AsyncArtifactStore(self.artifact_store)
+        sink = SqlAlchemyEventSink(
+            self.session_factory, task_id=task.id, tenant_id=task.tenant_id, actor=self.worker_actor,
+            correlation_id=task.correlation_id, attempt=self.attempt, tracker=tracker, step_ids=step_ids,
+            backend=store.backend, trace_context=(task.metadata_ or {}).get("trace_context"),
+        )
+        config = self._session_config(task, sink, store)
+        hub_tracker_owner = self.frame_sink if hasattr(self.frame_sink, "tracker") else None
+        if hub_tracker_owner is not None:
+            hub_tracker_owner.tracker = tracker
+        try:
+            outcome = asyncio.run(run_governed(
+                config=config,
+                plan=plan,
+                start_url=(task.metadata_ or {}).get("start_url"),
+                save_session_as=(task.metadata_ or {}).get("save_session_as") or None,
+                sink=sink,
+                tracker=tracker,
             ))
+        finally:
+            sink.close()
+            if self.control is not None and hasattr(self.control, "clear"):
+                try:
+                    self.control.clear(str(task.id))
+                except Exception as exc:  # a stale command expires on its own (one hour)
+                    logger.warning("task %s: control channel not cleared: %s", task.id, exc)
+        self.session.expire_all()
+        return self._finish(task, outcome, sink, config, started)
 
-        # 統計自癒事件
-        healed_steps = [
-            s.output_data.get("self_healing")
-            for s in task_steps
-            if s.output_data and s.output_data.get("self_healed")
-        ]
-        if healed_steps:
-            write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.self_healed",
-                "task",
-                str(task.id),
-                {
-                    "healed_count": len(healed_steps),
-                    "healed_steps": healed_steps,
-                    "correlation_id": task.correlation_id,
-                },
-            )
+    def _finish(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
+                started: float) -> dict:
+        if outcome.status == "aborted":
+            return self._aborted(task, outcome)
+        if outcome.status == "failed":
+            return self._failed(task, outcome.error or {"type": "TaskFailed", "message": "task failed",
+                                                        "step_no": None}, started)
+        return self._complete(task, outcome, sink, config, started)
 
-        # V1.4 統計人機協同 (HITL) 介入事件
-        from .services.live_telemetry import get_telemetry_broadcaster
-        from .services.dlp import get_dlp_service
+    def _aborted(self, task: models.Task, outcome: RunOutcome) -> dict:
+        task.completed_at = datetime.now(timezone.utc)
+        set_task_status(self.session, task, "aborted")
+        task.metadata_ = {**(task.metadata_ or {}), "aborted": True, "abort_reason": outcome.abort_reason}
+        self.session.add(task)
+        write_audit(self.session, task.tenant_id, self.worker_actor, "task.aborted", "task", str(task.id),
+                    {"reason": outcome.abort_reason, "attempt": self.attempt, "correlation_id": task.correlation_id})
+        self.session.commit()
+        return task.metadata_
 
-        broadcaster = get_telemetry_broadcaster()
-        interventions = broadcaster.get_interventions(str(task.id))
-        if interventions:
+    def _failed(self, task: models.Task, error: dict, started: float) -> dict:
+        """A deterministic failure: terminal, no retry, no DLQ."""
+        checks = [{"check": "execution_completed", "passed": False, "error_type": error.get("type"),
+                   "step_no": error.get("step_no")}]
+        self.session.add(models.Evaluation(task_id=task.id, evaluator_ver="1.0.0", score=0, verdict="fail",
+                                           checks=checks))
+        write_audit(self.session, task.tenant_id, self.worker_actor, "task.evaluated", "task", str(task.id),
+                    {"score": 0, "verdict": "fail", "correlation_id": task.correlation_id})
+        task.metadata_ = {**(task.metadata_ or {}),
+                          "evaluation": {"score": 0, "verdict": "fail", "checks": checks}}
+        mark_task_failed(self.session, task, _step_failure(error), actor=self.worker_actor,
+                         duration_seconds=time.monotonic() - started)
+        task.metadata_ = {**(task.metadata_ or {}),
+                          "error": {"type": error.get("type"), "message": error.get("message"),
+                                    "step_no": error.get("step_no")}}
+        self.session.add(task)
+        self.session.commit()
+        return task.metadata_
+
+    def _complete(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
+                  started: float) -> dict:
+        settings = self.settings
+        healed = list(sink.healed)
+        if healed:
+            write_audit(self.session, task.tenant_id, self.worker_actor, "task.self_healed", "task", str(task.id),
+                        {"healed_count": len(healed), "healed_steps": healed, "correlation_id": task.correlation_id})
+        intervened = bool(sink.interventions or sink.human_actions)
+        if intervened:
             task.human_intervened = True
-            write_audit(
-                self.session,
-                task.tenant_id,
-                self.worker_actor,
-                "task.human_intervened",
-                "task",
-                str(task.id),
-                {
-                    "interventions_count": len(interventions),
-                    "interventions": interventions,
-                    "correlation_id": task.correlation_id,
-                },
-            )
-
-        # V1.4 Zero-Trust DLP 防護狀態
-        dlp = get_dlp_service()
-        dlp_status = dlp.get_status()
-        if dlp.enabled and (dlp_status["masked_elements_count"] > 0 or dlp_status["redacted_strings_count"] > 0):
-            task.dlp_masked = True
-
-        # V1.4 跨瀏覽器引擎紀錄
-        engine = str((task.metadata_ or {}).get("browser_engine") or task.browser_engine or "chromium")
-        task.browser_engine = engine
+            write_audit(self.session, task.tenant_id, self.worker_actor, "task.human_intervened", "task", str(task.id),
+                        {"interventions_count": len(sink.interventions), "interventions": sink.interventions,
+                         "human_actions": sink.human_actions, "correlation_id": task.correlation_id})
+        task.dlp_masked = bool(config.mask_selectors)
+        task.browser_engine = self._engine(task)
 
         eval_result = evaluate_execution(
             {"metadata": task.metadata_},
-            {
-                "final_url": result.final_url,
-                "html": result.html,
-                "artifacts": result.artifacts,
-            },
+            {"final_url": outcome.final_url, "html": outcome.html, "artifacts": sink.artifacts},
         )
-
-        self.session.add(models.Evaluation(
-            task_id=task.id,
-            evaluator_ver="1.0.0",
-            score=eval_result.score,
-            verdict=eval_result.verdict,
-            checks=eval_result.checks,
-        ))
-        write_audit(
-            self.session,
-            task.tenant_id,
-            self.worker_actor,
-            "task.evaluated",
-            "task",
-            str(task.id),
-            {
-                "score": eval_result.score,
-                "verdict": eval_result.verdict,
-                "correlation_id": task.correlation_id,
-            },
-        )
+        self.session.add(models.Evaluation(task_id=task.id, evaluator_ver="1.0.0", score=eval_result.score,
+                                           verdict=eval_result.verdict, checks=eval_result.checks))
+        write_audit(self.session, task.tenant_id, self.worker_actor, "task.evaluated", "task", str(task.id),
+                    {"score": eval_result.score, "verdict": eval_result.verdict,
+                     "correlation_id": task.correlation_id})
         task.completed_at = datetime.now(timezone.utc)
         final_status = "completed" if eval_result.verdict == "pass" else "review"
         set_task_status(self.session, task, final_status)
+        video_id = next((a["id"] for a in sink.artifacts if a["type"] == "video"), None)
+        dlp_enabled = bool(getattr(settings, "dlp_enabled", True))
         task.metadata_ = {
             **(task.metadata_ or {}),
             "browser_engine": task.browser_engine,
             "matrix_id": task.matrix_id,
             "human_intervened": task.human_intervened,
             "dlp_masked": task.dlp_masked,
-            "browser_result": {
-                "final_url": result.final_url,
-                "title": result.title,
-                "observations": result.observations,
-            },
-            "evaluation": {
-                "score": eval_result.score,
-                "verdict": eval_result.verdict,
-                "checks": eval_result.checks,
-            },
+            "browser_result": {"final_url": outcome.final_url, "title": outcome.title,
+                               "observations": sink.observations},
+            "evaluation": {"score": eval_result.score, "verdict": eval_result.verdict, "checks": eval_result.checks},
             **({"video_artifact_id": video_id} if video_id else {}),
-            **({"self_healing": {"healed_count": len(healed_steps), "details": healed_steps}} if healed_steps else {}),
-            **({"remote_takeover": {"intervened": True, "interventions": interventions}} if interventions else {}),
-            **({"dlp": dlp_status} if dlp.enabled else {}),
+            **({"self_healing": {"healed_count": len(healed), "details": healed}} if healed else {}),
+            **({"remote_takeover": {"intervened": True, "interventions": sink.interventions,
+                                    "human_actions": sink.human_actions}} if intervened else {}),
+            "dlp": {
+                "enabled": dlp_enabled,
+                "mask": "context_init_script",
+                "mask_selectors_count": len(config.mask_selectors),
+                "redact_tokens": bool(config.redactor.enabled),
+            },
         }
-
         self.session.add(task)
-        write_audit(
-            self.session,
-            task.tenant_id,
-            self.worker_actor,
-            "task.completed" if final_status == "completed" else "task.review_required",
-            "task",
-            str(task.id),
-            {"status": final_status, "correlation_id": task.correlation_id},
-        )
+        write_audit(self.session, task.tenant_id, self.worker_actor,
+                    "task.completed" if final_status == "completed" else "task.review_required", "task", str(task.id),
+                    {"status": final_status, "correlation_id": task.correlation_id})
         TASK_EXECUTED.inc()
         TASK_DURATION.observe(time.monotonic() - started)
         return task.metadata_
+
+
+def _step_failure(error: dict) -> Exception:
+    """An exception whose class name is the recorded error type, for mark_task_failed."""
+    name = str(error.get("type") or "TaskFailed")
+    if not name.isidentifier():
+        name = "TaskFailed"
+    return type(name, (Exception,), {})(str(error.get("message") or name))
 
 
 def _artifact_media_type(artifact_type: str) -> str:

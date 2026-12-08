@@ -5,7 +5,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "browser-agent"
-    app_version: str = "1.5.0-alpha.1"
+    app_version: str = "1.5.0"
     app_env: str = "local"
     app_log_level: str = "INFO"
     app_secret_key: str = "change-me"
@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     # V1.3 即時廣播與自癒引擎
     live_broadcast_enabled: bool = True
     self_healing_enabled: bool = True
-    self_healing_threshold: float = 0.75
+    self_healing_threshold: float = 0.65
 
     # V1.4 雙向即時遠端接管 (HITL)
     remote_takeover_enabled: bool = True
@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     task_create_rate_limit_per_minute: int = 60
     idempotency_ttl_seconds: int = 86400
     task_lock_ttl_seconds: int = 300
+    worker_max_poll_interval_seconds: int = 1800
     max_task_retries: int = 2
     task_timeout_seconds: int = 120
     browser_headless: bool = True

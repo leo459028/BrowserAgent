@@ -52,25 +52,6 @@ class ZeroTrustDLPService:
         self._masked_elements_count = 0
         self._redacted_strings_count = 0
 
-    def mask_page(self, page: Any) -> int:
-        """
-        向 Playwright Page 注入脫敏 CSS 樣式，將密碼框與敏感標籤以高斯模糊遮罩
-        """
-        if not self.enabled or not self.mask_passwords:
-            return 0
-        try:
-            # 統計頁面上符合遮罩條件之元素數量
-            selector = 'input[type="password"], [data-sensitive="true"], input[name*="card"], input[name*="cvv"], input[name*="ssn"], input[autocomplete*="cc-"]'
-            count = page.locator(selector).count()
-            if count > 0:
-                page.add_style_tag(content=DLP_CSS_MASK)
-                self._masked_elements_count += count
-                logger.debug("DLP masked %d sensitive elements on page", count)
-            return count
-        except Exception as e:
-            logger.warning("Failed to inject DLP mask CSS into page: %s", e)
-            return 0
-
     def redact_text(self, text: str) -> tuple[str, int]:
         """
         以正規表達式掃描字串並遮蔽敏感 Token、卡號、密碼等

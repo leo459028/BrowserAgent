@@ -1813,6 +1813,19 @@
     // --- V1.3 Live Screen Telemetry & WebSocket 直播 ---
     let currentLiveSocket = null;
 
+    // Takeover buttons follow the worker's state: each live frame carries `paused`.
+    function applyTakeoverState(paused) {
+      const takeoverPill = $("takeover-status-pill");
+      if (takeoverPill) {
+        takeoverPill.className = paused ? "status warn" : "status pass";
+        takeoverPill.textContent = paused ? "PAUSED (HITL)" : "AUTO";
+      }
+      if ($("btn-pause-takeover")) $("btn-pause-takeover").disabled = paused;
+      if ($("btn-resume-takeover")) $("btn-resume-takeover").disabled = !paused;
+      if ($("remote-key-input")) $("remote-key-input").disabled = !paused;
+      if ($("btn-send-keys")) $("btn-send-keys").disabled = !paused;
+    }
+
     function startLiveStream(taskId) {
       stopLiveStream();
       const imgEl = $("live-screen-img");
@@ -1842,6 +1855,7 @@
               if (placeholder) placeholder.style.display = "none";
               if ($("live-stream-step")) $("live-stream-step").textContent = `Step: ${payload.step_no || '-'} (${payload.action || '-'})`;
               if ($("live-stream-url")) $("live-stream-url").textContent = `URL: ${payload.url || '-'}`;
+              if (typeof payload.paused === "boolean") applyTakeoverState(payload.paused);
             } else if (payload.type === "aborted") {
               if (statusPill) {
                 statusPill.className = "status failed";
@@ -1850,24 +1864,7 @@
               if (abortBtn) abortBtn.disabled = true;
               stopLiveStream();
             } else if (payload.type === "takeover_state") {
-              const takeoverPill = $("takeover-status-pill");
-              if (takeoverPill) {
-                if (payload.paused) {
-                  takeoverPill.className = "status warn";
-                  takeoverPill.textContent = "PAUSED (HITL)";
-                  if ($("btn-pause-takeover")) $("btn-pause-takeover").disabled = true;
-                  if ($("btn-resume-takeover")) $("btn-resume-takeover").disabled = false;
-                  if ($("remote-key-input")) $("remote-key-input").disabled = false;
-                  if ($("btn-send-keys")) $("btn-send-keys").disabled = false;
-                } else {
-                  takeoverPill.className = "status pass";
-                  takeoverPill.textContent = "AUTO";
-                  if ($("btn-pause-takeover")) $("btn-pause-takeover").disabled = false;
-                  if ($("btn-resume-takeover")) $("btn-resume-takeover").disabled = true;
-                  if ($("remote-key-input")) $("remote-key-input").disabled = true;
-                  if ($("btn-send-keys")) $("btn-send-keys").disabled = true;
-                }
-              }
+              applyTakeoverState(!!payload.paused);
             }
           } catch (e) {}
         };

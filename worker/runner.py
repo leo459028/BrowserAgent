@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session
 from browser_agent.config import get_settings
 from browser_agent.db import get_session_factory
 from browser_agent import models
+from browser_agent.execution.control import get_control_channel
+from browser_agent.execution.live import get_live_hub
 from browser_agent.runner import TaskRunner
 from browser_agent.services.tasks import mark_task_failed
 
@@ -15,7 +17,7 @@ def coerce_task_id(task_id: str | uuid.UUID) -> uuid.UUID:
         return task_id
     return uuid.UUID(task_id)
 
-def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True):
+def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True, attempt: int = 1):
     session: Session = get_session_factory()()
     task_uuid = coerce_task_id(task_id)
     started = time.monotonic()
@@ -30,6 +32,11 @@ def run_task(task_id: str | uuid.UUID, *, mark_failed_on_error: bool = True):
             timeout_seconds=settings.task_timeout_seconds,
             worker_actor=f"service:{settings.worker_service_id}",
             record_video=settings.worker_record_video_default,
+            session_factory=get_session_factory(),
+            settings=settings,
+            attempt=attempt,
+            control=get_control_channel(settings) if settings.remote_takeover_enabled else None,
+            frame_sink=get_live_hub(settings) if settings.live_broadcast_enabled else None,
         )
         runner.run(task)
         session.commit()

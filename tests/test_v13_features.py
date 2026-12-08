@@ -14,8 +14,12 @@ from browser_agent.crypto.kms import (
     encrypt_session_vault_payload,
     decrypt_session_vault_payload,
 )
-from browser_agent.services.self_healing import HeuristicSelfHealingEngine
-from browser_agent.services.live_telemetry import LiveTelemetryBroadcaster, ExecutionAbortedException
+import asyncio
+
+from browser_agent.execution.control import MemoryControlChannel
+from browser_agent.execution.live import MemoryLiveHub
+from browser_agent.execution.steps import StepTracker
+from browser_guard import ControlCommand
 from browser_agent.auth import (
     generate_oidc_pkce,
     build_oidc_auth_url,
@@ -120,92 +124,26 @@ def test_kms_providers_status_and_mock_capabilities():
     local = LocalKmsProvider("01234567890123456789012345678901")
     assert local.status()["status"] == "active"
 
-    aws = AwsKmsProvider("arn:aws:kms:us-east-1:123456789012:key/test-key")
-    assert aws.status()["provider"] == "aws"
+    # No fallback keys: AWS and Vault go through an injected client / post (see tests/platform/test_kms_fail_closed.py).
+    from unittest.mock import Mock
+    dek = b"k" * 32
+    client = Mock()
+    client.generate_data_key.return_value = {"Plaintext": dek, "CiphertextBlob": b"blob"}
+    client.decrypt.return_value = {"Plaintext": dek}
+    aws = AwsKmsProvider("arn:aws:kms:us-east-1:123456789012:key/test-key", client=client)
+    assert aws.status()["provider"] == "aws" and aws.status()["status"] == "active"
 
-    vault = VaultKmsProvider("http://localhost:8200", "token", "transit-key")
-    assert vault.status()["provider"] == "vault"
-
-
-# --- 2. Heuristic Self-Healing 測試 ---
-
-def test_heuristic_self_healing_fallback_cascade():
-    engine = HeuristicSelfHealingEngine(confidence_threshold=0.6)
-
-    class MockPageFallback:
-        def locator(self, sel):
-            class Loc:
-                def __init__(self, s):
-                    self.s = s
-                @property
-                def first(self):
-                    return self
-                def count(self):
-                    return 1 if self.s == "#fallback-btn" else 0
-                def is_visible(self, timeout=None):
-                    return self.s == "#fallback-btn"
-            return Loc(sel)
-
-    page = MockPageFallback()
-    loc, heal_info = engine.resolve_target(
-        page=page,
-        target="#missing-primary-btn",
-        action="click",
-        fallback_selectors=["#secondary-missing", "#fallback-btn"],
-    )
-    assert heal_info is not None
-    assert heal_info["self_healed"] is True
-    assert heal_info["strategy"] == "fallback_cascade"
-    assert heal_info["repaired_target"] == "#fallback-btn"
+    import base64
+    def post(url, headers, body):
+        if "datakey" in url:
+            return {"data": {"plaintext": base64.b64encode(dek).decode(), "ciphertext": "vault:v1:blob"}}
+        return {"data": {"plaintext": base64.b64encode(dek).decode()}}
+    vault = VaultKmsProvider("http://localhost:8200", "token", "transit-key", post=post)
+    assert vault.status()["provider"] == "vault" and vault.status()["status"] == "active"
+    assert VaultKmsProvider("http://localhost:8200", "", "transit-key", post=post).status()["status"] == "unavailable"
 
 
-def test_heuristic_self_healing_dom_feature_matching():
-    engine = HeuristicSelfHealingEngine(confidence_threshold=0.5)
-
-    class MockPageDOM:
-        def locator(self, sel):
-            class Loc:
-                def __init__(self, s):
-                    self.s = s
-                @property
-                def first(self):
-                    return self
-                def count(self):
-                    return 1 if "login" in self.s or "Submit" in self.s or "auth" in self.s else 0
-                def is_visible(self, timeout=None):
-                    return False  # 主選擇器一律不可見
-            return Loc(sel)
-
-        def evaluate(self, script):
-            # 模擬 DOM 中的按鈕候選清單
-            return [
-                {
-                    "index": 0,
-                    "tag": "button",
-                    "type": "submit",
-                    "text": "Sign In to Account",
-                    "id": "btn-login-submit",
-                    "name": "login_submit",
-                    "aria_label": "Submit Login",
-                    "role": "button",
-                    "class_name": "btn btn-primary",
-                    "placeholder": "",
-                    "is_visible": True,
-                }
-            ]
-
-    page = MockPageDOM()
-    loc, heal_info = engine.resolve_target(
-        page=page,
-        target="#old-login-button",
-        action="click",
-        instruction="Click the login button to continue",
-    )
-    assert heal_info is not None
-    assert heal_info["self_healed"] is True
-    assert heal_info["strategy"] == "heuristic_feature_match"
-    assert "#btn-login-submit" in heal_info["repaired_target"] or "login" in heal_info["repaired_target"]
-    assert heal_info["confidence"] >= 0.5
+# --- 2. Heuristic Self-Healing: covered by tests/core/test_healing.py (browser_guard.healing) ---
 
 
 # --- 3. Multi-Priority Queues 測試 ---
@@ -248,24 +186,29 @@ def test_multi_priority_queue_routing_high_and_batch():
 # --- 4. Live Telemetry & Abort 測試 ---
 
 def test_live_telemetry_broadcaster_publish_and_abort():
-    broadcaster = LiveTelemetryBroadcaster()
+    """Retargeted (v1.5.0): frames go through MemoryLiveHub, abort through MemoryControlChannel."""
+    hub = MemoryLiveHub()
+    hub.tracker = StepTracker()
+    hub.tracker.bind("r1", 1, "click")
     task_id = str(uuid.uuid4())
 
     # 發布畫面幀
     test_frame = b"fake_jpeg_binary_bytes_12345"
-    broadcaster.publish_frame(task_id, test_frame, step_no=1, action="click", url="https://example.com")
+    asyncio.run(hub.publish(task_id, test_frame, {"url": "https://example.com", "paused": False, "request_id": "r1"}))
 
-    latest = broadcaster.get_latest_frame(task_id)
+    latest = hub.latest_frame(task_id)
     assert latest is not None
     assert latest["task_id"] == task_id
     assert latest["step_no"] == 1
     assert "data:image/jpeg;base64," in latest["data"]
 
-    # Abort 標記與查詢
-    assert broadcaster.is_aborted(task_id) is False
-    broadcaster.request_abort(task_id, reason="Emergency cancel")
-    assert broadcaster.is_aborted(task_id) is True
-    assert broadcaster.get_abort_info(task_id)["reason"] == "Emergency cancel"
+    # Abort 指令下發與查詢
+    channel = MemoryControlChannel()
+    assert asyncio.run(channel.receive(task_id, 0)) == []
+    channel.send(task_id, ControlCommand("abort", {"reason": "Emergency cancel"}))
+    commands = asyncio.run(channel.receive(task_id, 0))
+    assert [c.type for c in commands] == ["abort"]
+    assert commands[0].payload["reason"] == "Emergency cancel"
 
 
 # --- 5. OIDC PKCE & Auth Code 流程測試 ---
@@ -360,8 +303,8 @@ def test_helm_chart_files_structure():
     with open(chart_path, "r", encoding="utf-8") as f:
         chart_data = yaml.safe_load(f)
     assert chart_data["name"] == "browser-agent"
-    assert chart_data["version"] in {"1.3.0", "1.4.0", "1.4.2", "1.5.0-alpha.1"}
-    assert chart_data["appVersion"] in {"1.3.0", "1.4.0", "1.4.2", "1.5.0-alpha.1"}
+    assert chart_data["version"] in {"1.3.0", "1.4.0", "1.4.2", "1.5.0-alpha.1", "1.5.0"}
+    assert chart_data["appVersion"] in {"1.3.0", "1.4.0", "1.4.2", "1.5.0-alpha.1", "1.5.0"}
 
     # 驗證 values.yaml
     values_path = os.path.join(helm_dir, "values.yaml")
@@ -400,14 +343,13 @@ def test_helm_chart_files_structure():
 
 # --- 8. 向後相容性與生命週期進階測試 ---
 
-def test_plaintext_session_backward_compatibility():
-    """驗證舊版本未加密之明文 storage_state 仍可透明正常讀取"""
+def test_plaintext_session_is_rejected():
+    """v1.5: unencrypted legacy storage_state is rejected (fail closed), never parsed as plaintext."""
     legacy_payload = {"cookies": [{"name": "old_auth", "value": "legacy_val"}], "origins": []}
     legacy_bytes = json.dumps(legacy_payload).encode("utf-8")
 
-    # 無 encryption metadata
-    decrypted = decrypt_session_vault_payload(legacy_bytes, metadata={}, tenant_id="any-tenant")
-    assert decrypted == legacy_payload
+    with pytest.raises(ValueError, match="not encrypted"):
+        decrypt_session_vault_payload(legacy_bytes, metadata={}, tenant_id="any-tenant")
 
 
 def test_task_abort_api_and_broadcaster_event():
@@ -453,10 +395,11 @@ def test_task_abort_api_and_broadcaster_event():
     assert abort_resp.status_code == 200
     assert abort_resp.json()["aborted"] is True
 
-    # 驗證 Broadcaster 收到 abort 標記
-    from browser_agent.services.live_telemetry import get_telemetry_broadcaster
-    broadcaster = get_telemetry_broadcaster()
-    assert broadcaster.is_aborted(str(task_id)) is True
+    # 驗證 Control Channel 收到 abort 指令 (memory mode: the process-wide channel)
+    from browser_agent.execution.control import get_control_channel
+    commands = asyncio.run(get_control_channel(get_settings()).receive(str(task_id), 0))
+    assert [c.type for c in commands] == ["abort"]
+    assert commands[0].payload["reason"] == "Aborted by ops@example.com"
 
 
 def test_session_validate_api_endpoint():

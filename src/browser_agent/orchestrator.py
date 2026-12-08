@@ -6,9 +6,10 @@ from sqlalchemy.orm import Session
 from . import models
 from .audit import write_audit
 from .metrics import TASK_CREATED
+from .planner import CALLER_PLANNER_METADATA, validate_caller_plan
 from .policy import evaluate_task_policy
 from .security import inspect_instructions
-from .services.tasks import APPROVABLE_STATUSES, set_task_status, set_task_status_with_audit
+from .services.tasks import APPROVABLE_STATUSES, commit_then_publish, set_task_status, set_task_status_with_audit
 
 class Orchestrator:
     def __init__(self, session: Session, bus):
@@ -29,7 +30,13 @@ class Orchestrator:
         security = inspect_instructions(payload["instructions"])
         if not security.allowed:
             raise ValueError(security.reason)
-        metadata = payload.get("metadata", {}) or {}
+        metadata = dict(payload.get("metadata", {}) or {})
+        # The planner block describes where the plan came from; only the platform writes it.
+        metadata.pop("planner", None)
+        if "plan" in metadata:
+            # A caller-supplied plan is validated before anything is written (PlanValidationError).
+            metadata["plan"] = validate_caller_plan(metadata["plan"])
+            metadata["planner"] = dict(CALLER_PLANNER_METADATA)
         if idempotency_key or request_hash:
             reliability = dict(metadata.get("reliability") or {})
             if idempotency_key:
@@ -132,6 +139,7 @@ class Orchestrator:
     ) -> models.Approval:
         if task.status not in APPROVABLE_STATUSES:
             raise ValueError(f"cannot approve task in status {task.status}")
+        previous_status = task.status
 
         approval = models.Approval(task_id=task.id, approved_by=approved_by_label, note=note)
         task.approved_by = approved_by_user_id
@@ -194,9 +202,7 @@ class Orchestrator:
                 "priority": task_priority,
             }
         self.session.add(task)
-        self.session.flush()
-
-        self.bus.publish(topic, str(task.id), {
+        event = {
             "event_id": str(uuid.uuid4()),
             "event_type": "task.queued",
             "task_id": str(task.id),
@@ -207,5 +213,7 @@ class Orchestrator:
             "note": note,
             "correlation_id": getattr(task, "correlation_id", None),
             **(actor_payload or {}),
-        })
+        }
+        commit_then_publish(self.session, task, lambda: self.bus.publish(topic, str(task.id), event),
+                            revert_status=previous_status, actor=approved_by_label)
         return approval

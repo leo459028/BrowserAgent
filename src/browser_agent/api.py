@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -30,7 +31,9 @@ from .auth import (
     exchange_oidc_code_for_token,
 )
 from .crypto.kms import get_kms_provider, decrypt_session_vault_payload
-from .services.live_telemetry import get_telemetry_broadcaster
+from .execution.control import ControlUnavailable, get_control_channel
+from .execution.live import get_live_hub
+from browser_guard import ControlCommand
 from .services.dlp import get_dlp_service
 from .services.federation import get_federation_manager
 
@@ -53,12 +56,13 @@ from .schemas import (
 from .services.scheduler import compute_next_run, evaluate_scheduled_tasks, trigger_scheduled_task
 from .tracing.exporter import get_otlp_exporter
 from .orchestrator import Orchestrator
+from .planner import PlanValidationError, validate_caller_plan
 from .skillhub import SkillHub
 from .kafka import get_bus
 from .logging import configure_logging
 from .audit import write_audit
 from .reliability import get_reliability_store
-from .services.tasks import set_task_status
+from .services.tasks import QueuePublishError, commit_then_publish, latest_attempt_steps, set_task_status
 from .services.artifacts import build_artifact_store_from_settings
 from .metrics import HTTP_DURATION, HTTP_REQUESTS, PRODUCTION_READINESS
 from .request_context import (
@@ -98,10 +102,36 @@ DEFAULT_TASK_PAYLOAD = {
 def healthz():
     return {"status": "ok"}
 
+def configuration_checks(settings) -> tuple[dict, list[str]]:
+    """Configuration that keeps the API serving but needs an operator: reported as degraded."""
+    checks: dict = {}
+    warnings: list[str] = []
+    if hasattr(settings, "allowlist_domains"):
+        domains = settings.allowlist_domain_set
+        allow_all = "*" in domains
+        ready = bool(domains)
+        checks["allowlist"] = {"ready": ready, "domains_count": len(domains), "allow_all": allow_all}
+        if not ready:
+            warnings.append("ALLOWLIST_DOMAINS is empty: all navigation is blocked")
+    if hasattr(settings, "kms_provider"):
+        provider = (settings.kms_provider or "local").lower()
+        if provider == "local":
+            key = settings.kms_master_key or ""
+            ready = len(key.encode("utf-8")) == 32
+            message = "local key-encryption key is 32 bytes" if ready else "KMS_MASTER_KEY must be exactly 32 bytes"
+            if not ready:
+                warnings.append("KMS_MASTER_KEY must be exactly 32 bytes")
+        else:
+            ready, message = True, "checked by GET /v1/ops/kms/status"
+        checks["kms"] = {"ready": ready, "provider": provider, "message": message}
+    return checks, warnings
+
+
 @router.get("/readyz")
 def readyz(session: Session = Depends(get_session)):
     session.execute(select(1))
-    return {"status": "ready"}
+    checks, warnings = configuration_checks(get_settings())
+    return {"status": "degraded" if warnings else "ready", "checks": checks, "warnings": warnings}
 
 @router.get("/metrics")
 def metrics(actor: ActorContext = Depends(require_roles("operator", "admin"))):
@@ -167,6 +197,9 @@ def operations_readiness(
     artifact_backend = settings.artifact_backend.lower()
     if settings.auth_mode.lower() == "jwks" and not getattr(settings, "auth_jwks_url", "") and not getattr(settings, "auth_oidc_issuer_url", ""):
         warnings.append("AUTH_JWKS_URL or AUTH_OIDC_ISSUER_URL is not configured")
+    config_checks, config_warnings = configuration_checks(settings)
+    checks.update(config_checks)
+    warnings.extend(config_warnings)
     checks.update({
         "database": {"ready": db_ready},
         "reliability": reliability_status,
@@ -392,6 +425,20 @@ def _correlation_id(request: Request) -> str:
 def actor_request_payload(actor: ActorContext) -> dict:
     return {**actor.audit_payload(), **request_context_payload()}
 
+def _invalid_plan(exc: PlanValidationError) -> HTTPException:
+    return HTTPException(status_code=422, detail={"message": "invalid plan", "errors": exc.errors})
+
+
+def _validate_template_plan(task_template: dict | None) -> None:
+    """A scheduled task template that carries metadata.plan must carry a valid one (422)."""
+    metadata = (task_template or {}).get("metadata") or {}
+    if isinstance(metadata, dict) and "plan" in metadata:
+        try:
+            validate_caller_plan(metadata["plan"])
+        except PlanValidationError as exc:
+            raise _invalid_plan(exc)
+
+
 @router.post("/v1/tasks")
 def create_task(
     req: TaskCreateRequest,
@@ -448,6 +495,9 @@ def create_task(
             request_hash=request_hash if idempotency_key else None,
         )
         session.commit()
+    except PlanValidationError as exc:
+        session.rollback()
+        raise _invalid_plan(exc)
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=400, detail=str(exc))
@@ -507,9 +557,11 @@ def replay_dlq_task(
     if not is_replayable_dlq_task(task):
         raise HTTPException(status_code=409, detail="task is not replayable from DLQ")
     replay = apply_dlq_replay(session, task, actor, note="DLQ replay")
-    session.flush()
-    publish_replay_event(bus, task, actor, "DLQ replay")
-    session.commit()
+    try:
+        commit_then_publish(session, task, lambda: publish_replay_event(bus, task, actor, "DLQ replay"),
+                            revert_status="failed", actor=actor.email)
+    except QueuePublishError as exc:
+        raise HTTPException(status_code=503, detail=f"task queue unavailable: {exc}")
     return {
         "task_id": str(task.id),
         "status": task.status,
@@ -541,7 +593,12 @@ def bulk_replay_dlq_tasks(
             skipped.append({"task_id": str(task.id), "reason": "not_replayable"})
             continue
         apply_dlq_replay(session, task, actor, note=note)
-        publish_replay_event(bus, task, actor, note)
+        try:
+            commit_then_publish(session, task, lambda: publish_replay_event(bus, task, actor, note),
+                                revert_status="failed", actor=actor.email)
+        except QueuePublishError:
+            skipped.append({"task_id": str(task.id), "reason": "queue_unavailable"})
+            continue
         replayed.append({"task_id": str(task.id), "status": task.status})
     session.commit()
     return {"replayed": replayed, "skipped": skipped}
@@ -668,6 +725,7 @@ def get_task_replay(
         timeline.append({
             "kind": "step",
             "created_at": step.created_at.isoformat(),
+            "attempt": (step.output_data or {}).get("attempt", 1),
             "step_no": step.step_no,
             "action_type": step.action_type,
             "target": step.target,
@@ -693,7 +751,7 @@ def get_task_replay(
             "checks": evaluation.checks,
         })
     steps_visual = []
-    for step in sorted(getattr(task, "steps", []), key=lambda item: item.step_no):
+    for step in latest_attempt_steps(getattr(task, "steps", [])):
         out = step.output_data or {}
         art_id = out.get("screenshot_artifact_id")
         steps_visual.append({
@@ -746,6 +804,8 @@ def get_artifact_content(
     if not artifact:
         raise HTTPException(status_code=404, detail="artifact not found")
     ensure_artifact_access(artifact, actor.tenant_id)
+    if getattr(artifact, "artifact_type", None) == "trace" and not set(actor.roles).intersection({"operator", "admin"}):
+        raise HTTPException(status_code=403, detail="trace artifacts require operator or admin")
     settings = get_settings()
     metadata = artifact.metadata_ or {}
     media_type = metadata.get("content_type") or metadata.get("media_type") or "application/octet-stream"
@@ -795,7 +855,7 @@ def serialize_task(task) -> dict:
                 "output_data": s.output_data,
                 "error_message": s.error_message,
             }
-            for s in sorted(task.steps, key=lambda x: x.step_no)
+            for s in latest_attempt_steps(task.steps)
         ],
         "artifacts": artifacts,
     }
@@ -874,6 +934,10 @@ def apply_dlq_replay(session: Session, task, actor: ActorContext, note: str) -> 
     task.completed_at = None
     task.started_at = None
     set_task_status(session, task, "queued")
+    try:  # a command left from the failed run must not pause or abort the replay
+        get_control_channel(get_settings()).clear(str(task.id))
+    except ControlUnavailable as exc:
+        logger.warning("task %s: control channel not cleared before replay: %s", task.id, exc)
     write_audit(
         session,
         task.tenant_id,
@@ -984,6 +1048,8 @@ def approve_task(
             actor_payload=actor_request_payload(actor),
         )
         session.commit()
+    except QueuePublishError as exc:
+        raise HTTPException(status_code=503, detail=f"task queue unavailable: {exc}")
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=409, detail=str(exc))
@@ -1067,6 +1133,7 @@ def create_scheduled_task(
     actor: ActorContext = Depends(require_roles("creator", "admin")),
     session: Session = Depends(get_session),
 ):
+    _validate_template_plan(req.task_template)
     try:
         next_run = compute_next_run(req.cron_expression)
     except ValueError as exc:
@@ -1111,9 +1178,15 @@ def create_scheduled_task(
 def update_scheduled_task(
     schedule_id: str,
     req: ScheduledTaskUpdateRequest,
-    actor: ActorContext = Depends(require_roles("creator", "admin")),
+    actor: ActorContext = Depends(require_roles("creator", "operator", "admin")),
     session: Session = Depends(get_session),
 ):
+    # Operators pause and resume schedules; changing what a schedule runs stays with creator / admin.
+    if not set(actor.roles).intersection({"creator", "admin"}):
+        if req.model_dump(exclude_unset=True).keys() - {"is_active"}:
+            raise HTTPException(status_code=403, detail="insufficient role")
+    if req.task_template is not None:
+        _validate_template_plan(req.task_template)
     sched = session.get(models.ScheduledTask, uuid.UUID(schedule_id))
     if not sched or sched.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="scheduled task not found")
@@ -1217,7 +1290,23 @@ def list_sessions(
                 "status": meta.get("status", "valid"),
                 "encryption": meta.get("encryption") or {"encrypted": False, "algorithm": "none"},
             }
+            if sessions_by_name[s_name]["status"] != "revoked":
+                reason = _session_invalid_reason(a, actor.tenant_id)
+                if reason:
+                    sessions_by_name[s_name]["status"] = "invalid"
+                    sessions_by_name[s_name]["invalid_reason"] = reason
     return list(sessions_by_name.values())
+
+
+def _session_invalid_reason(artifact, tenant_id) -> str | None:
+    """Try to decrypt one stored session; return the error text, or None when it decrypts."""
+    try:
+        store = build_artifact_store_from_settings(get_settings())
+        decrypt_session_vault_payload(store.read_bytes(artifact.uri), artifact.metadata_ or {},
+                                      tenant_id=str(tenant_id))
+    except Exception as exc:  # noqa: BLE001 - one bad session never fails the list
+        return str(exc) or type(exc).__name__
+    return None
 
 
 @router.post("/v1/sessions/{session_name}/validate")
@@ -1421,7 +1510,11 @@ def oidc_logout(response: Response):
 def get_kms_status(actor: ActorContext = Depends(require_roles("operator", "admin"))):
     """取得當前 Session Vault 之 KMS 信封加密狀態"""
     settings = get_settings()
-    provider = get_kms_provider(settings)
+    try:
+        provider = get_kms_provider(settings)
+    except Exception as exc:  # noqa: BLE001 - e.g. a wrong-length local key: report, never 500
+        return {"provider": (settings.kms_provider or "local").lower(), "key_id": settings.kms_key_id,
+                "status": "unavailable", "error": str(exc)}
     return provider.status()
 
 
@@ -1450,11 +1543,24 @@ def get_task_live_frame(
     actor: ActorContext = Depends(require_roles("creator", "approver", "operator", "admin")),
 ):
     """取得執行中任務的最新單一畫面幀（供輪詢或降級檢視）"""
-    broadcaster = get_telemetry_broadcaster()
-    frame = broadcaster.get_latest_frame(task_id)
+    try:
+        frame = get_live_hub(get_settings()).latest_frame(task_id)
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
     if not frame:
         return {"task_id": task_id, "frame_available": False, "message": "No active live frame"}
     return {"task_id": task_id, "frame_available": True, **frame}
+
+
+def _send_control(task_id: str, command: ControlCommand, event: dict | None = None) -> None:
+    """Deliver an operator command to the task's session (and an event to live viewers), or 503."""
+    settings = get_settings()
+    try:
+        get_control_channel(settings).send(task_id, command)
+        if event is not None:
+            get_live_hub(settings).publish_event(task_id, {"task_id": task_id, "timestamp": time.time(), **event})
+    except ControlUnavailable:
+        raise HTTPException(status_code=503, detail="control channel unavailable")
 
 
 @router.post("/v1/tasks/{task_id}/abort")
@@ -1468,8 +1574,9 @@ def abort_task_execution(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.request_abort(task_id, reason=f"Aborted by {actor.email}")
+    reason = f"Aborted by {actor.email}"
+    _send_control(task_id, ControlCommand("abort", {"reason": reason}, operator=actor.email),
+                  {"type": "aborted", "reason": reason})
 
     write_audit(
         session,
@@ -1488,20 +1595,42 @@ def abort_task_execution(
 async def task_live_stream(websocket: WebSocket, task_id: str):
     """WebSocket 雙向/低延遲畫面幀廣播端點"""
     await websocket.accept()
-    broadcaster = get_telemetry_broadcaster()
-    queue = await broadcaster.subscribe(task_id)
-    try:
-        while True:
-            payload = await queue.get()
+    stream = get_live_hub(get_settings()).subscribe(task_id)
+
+    async def pump() -> None:
+        async for payload in stream:
             await websocket.send_json(payload)
             if payload.get("type") == "aborted":
-                break
+                return
+
+    async def until_disconnect() -> None:
+        while (await websocket.receive()).get("type") != "websocket.disconnect":
+            pass
+
+    pump_task = asyncio.ensure_future(pump())
+    disconnect_task = asyncio.ensure_future(until_disconnect())
+    try:
+        # The viewer may leave while no frame flows (e.g. after the task ended): watch for it.
+        await asyncio.wait({pump_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        if pump_task.done():
+            disconnect_task.cancel()
+            pump_task.result()
+            await websocket.close()
+        else:
+            pump_task.cancel()
+            try:
+                await pump_task
+            except asyncio.CancelledError:
+                pass
+    except ControlUnavailable as exc:
+        logger.warning("Live stream for task %s unavailable: %s", task_id, exc)
+        await websocket.close(code=1011)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
         logger.debug("Live stream websocket client closed: %s", exc)
     finally:
-        await broadcaster.unsubscribe(task_id, queue)
+        await stream.aclose()
 
 
 # --- V1.4 雙向即時遠端接管 (HITL) 端點 ---
@@ -1518,8 +1647,7 @@ def interact_with_task(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.queue_action(task_id, req.model_dump())
+    _send_control(task_id, ControlCommand("human_action", req.model_dump(), operator=actor.email))
     return {"queued": True, "task_id": task_id, "action": req.action}
 
 
@@ -1535,8 +1663,8 @@ def pause_task_for_hitl(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.pause_task(task_id, operator=actor.email, reason=req.reason)
+    _send_control(task_id, ControlCommand("pause", {"reason": req.reason}, operator=actor.email),
+                  {"type": "takeover_state", "paused": True, "operator": actor.email, "reason": req.reason})
 
     write_audit(
         session,
@@ -1562,8 +1690,8 @@ def resume_task_after_hitl(
     if not task or task.tenant_id != actor.tenant_id:
         raise HTTPException(status_code=404, detail="task not found")
 
-    broadcaster = get_telemetry_broadcaster()
-    broadcaster.resume_task(task_id, operator=actor.email)
+    _send_control(task_id, ControlCommand("resume", {}, operator=actor.email),
+                  {"type": "takeover_state", "paused": False, "operator": actor.email})
 
     write_audit(
         session,
@@ -1620,6 +1748,9 @@ def create_cross_browser_matrix_tasks(
                 actor_payload=actor_request_payload(actor),
             )
             created_tasks.append(t)
+        except PlanValidationError as exc:
+            session.rollback()
+            raise _invalid_plan(exc)
         except ValueError as exc:
             session.rollback()
             raise HTTPException(status_code=400, detail=str(exc))

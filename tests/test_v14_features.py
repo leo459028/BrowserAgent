@@ -9,7 +9,10 @@ from browser_agent.config import get_settings
 from browser_agent.api import create_app
 from browser_agent.services.dlp import ZeroTrustDLPService, get_dlp_service
 from browser_agent.services.federation import ClusterFederationManager, get_federation_manager
-from browser_agent.services.live_telemetry import LiveTelemetryBroadcaster
+import asyncio
+
+from browser_agent.execution.control import MemoryControlChannel
+from browser_guard import ControlCommand
 from browser_agent.auth import create_access_token, ActorContext
 from browser_agent.orchestrator import Orchestrator
 from browser_agent import models
@@ -67,28 +70,6 @@ class FakeBus:
         self.published.append((topic, key, payload))
 
 
-class FakeLocator:
-    def __init__(self, count_val=1):
-        self._count = count_val
-
-    def count(self):
-        return self._count
-
-
-class FakePage:
-    def __init__(self, sensitive_count=2):
-        self._sensitive_count = sensitive_count
-        self.added_styles = []
-        self.clicks = []
-        self.typed_text = []
-
-    def locator(self, selector):
-        return FakeLocator(self._sensitive_count)
-
-    def add_style_tag(self, content=None):
-        self.added_styles.append(content)
-
-
 # --- 1. 跨瀏覽器引擎與矩陣派發測試 ---
 
 def test_cross_browser_matrix_task_creation_and_attributes():
@@ -119,57 +100,39 @@ def test_cross_browser_matrix_task_creation_and_attributes():
 # --- 2. 雙向即時遠端接管 (HITL) 測試 ---
 
 def test_remote_takeover_broadcaster_pause_action_and_resume():
-    broadcaster = LiveTelemetryBroadcaster()
+    """Retargeted (v1.5.0): pause, human actions and resume are commands on MemoryControlChannel;
+    the session applies them (tests/core/test_control.py) and records interventions."""
+    channel = MemoryControlChannel()
     task_id = str(uuid.uuid4())
+    op = "operator@example.com"
 
-    # 1. 預設未暫停
-    assert broadcaster.is_paused(task_id) is False
+    # 1. 預設無待處理指令
+    assert asyncio.run(channel.receive(task_id, 0)) == []
 
     # 2. 暫停進入 HITL 接管模式
-    broadcaster.pause_task(task_id, operator="operator@example.com", reason="Solve captcha")
-    assert broadcaster.is_paused(task_id) is True
-    pause_info = broadcaster.get_pause_info(task_id)
-    assert pause_info["operator"] == "operator@example.com"
-    assert pause_info["reason"] == "Solve captcha"
+    channel.send(task_id, ControlCommand("pause", {"reason": "Solve captcha"}, operator=op))
 
     # 3. 下發反向操作指令 (點擊與鍵盤輸入)
-    broadcaster.queue_action(task_id, {"action": "click", "x": 350.5, "y": 210.0})
-    broadcaster.queue_action(task_id, {"action": "type", "text": "my_secure_code_123"})
-    broadcaster.queue_action(task_id, {"action": "press", "key": "Enter"})
-
-    actions = broadcaster.get_and_clear_pending_actions(task_id)
-    assert len(actions) == 3
-    assert actions[0]["action"] == "click"
-    assert actions[0]["x"] == 350.5
-    assert actions[1]["action"] == "type"
-    assert actions[1]["text"] == "my_secure_code_123"
-    assert actions[2]["action"] == "press"
-
-    # 取出後隊列應為空
-    assert len(broadcaster.get_and_clear_pending_actions(task_id)) == 0
+    channel.send(task_id, ControlCommand("human_action", {"action": "click", "x": 350.5, "y": 210.0}, operator=op))
+    channel.send(task_id, ControlCommand("human_action", {"action": "type", "text": "my_secure_code_123"}, operator=op))
+    channel.send(task_id, ControlCommand("human_action", {"action": "press", "key": "Enter"}, operator=op))
 
     # 4. 恢復自動化推進
-    broadcaster.resume_task(task_id, operator="operator@example.com")
-    assert broadcaster.is_paused(task_id) is False
+    channel.send(task_id, ControlCommand("resume", {}, operator=op))
 
-    # 5. 檢核人機介入歷程記錄
-    interventions = broadcaster.get_interventions(task_id)
-    assert len(interventions) == 1
-    assert interventions[0]["operator"] == "operator@example.com"
-    assert "duration_seconds" in interventions[0]
+    commands = asyncio.run(channel.receive(task_id, 0))
+    assert [c.type for c in commands] == ["pause", "human_action", "human_action", "human_action", "resume"]
+    assert commands[0].payload["reason"] == "Solve captcha"
+    assert commands[1].payload == {"action": "click", "x": 350.5, "y": 210.0}
+    assert commands[2].payload["text"] == "my_secure_code_123"
+    assert commands[3].payload["key"] == "Enter"
+    assert {c.operator for c in commands} == {op}
+
+    # 取出後隊列應為空
+    assert asyncio.run(channel.receive(task_id, 0)) == []
 
 
 # --- 3. Zero-Trust DLP 動態資料防洩測試 ---
-
-def test_zero_trust_dlp_page_masking():
-    dlp = ZeroTrustDLPService(enabled=True, mask_passwords=True, redact_tokens=True)
-    fake_page = FakePage(sensitive_count=3)
-
-    masked_count = dlp.mask_page(fake_page)
-    assert masked_count == 3
-    assert len(fake_page.added_styles) == 1
-    assert "filter: blur(8px)" in fake_page.added_styles[0]
-
 
 def test_zero_trust_dlp_text_and_data_redaction():
     dlp = ZeroTrustDLPService(enabled=True, mask_passwords=True, redact_tokens=True)
