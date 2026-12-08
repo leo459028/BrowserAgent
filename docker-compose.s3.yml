@@ -1,0 +1,40 @@
+# Optional S3 artifact backend for the local stack.
+#   docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
+# The upstream minio/minio and quay.io/minio/minio images no longer allow
+# anonymous pulls; this uses Chainguard's MinIO build, pinned by digest.
+# To update: docker buildx imagetools inspect cgr.dev/chainguard/minio:latest
+services:
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio12345
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+
+  api:
+    depends_on:
+      - minio
+    environment:
+      ARTIFACT_BACKEND: s3
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minio
+      MINIO_SECRET_KEY: minio12345
+      MINIO_BUCKET: browser-agent
+
+  worker:
+    depends_on:
+      - minio
+    environment:
+      ARTIFACT_BACKEND: s3
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minio
+      MINIO_SECRET_KEY: minio12345
+      MINIO_BUCKET: browser-agent
+
+volumes:
+  miniodata:

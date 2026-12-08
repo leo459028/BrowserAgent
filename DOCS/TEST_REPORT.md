@@ -77,6 +77,26 @@ docker compose exec -T api pytest -q
 ```
 **Verdict: 105 passed in containerized Linux environment.** All 7 microservices (`api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper`, `minio`) reported healthy.
 
+### 2.1 Compose without the removed MinIO image — 2026-12-08
+
+`minio/minio:latest` and `quay.io/minio/minio:latest` no longer allow anonymous pulls (`docker manifest inspect` → `denied: requested access to the resource is denied`), so `docker compose up` failed before any container started. The default stack now runs without MinIO (`ARTIFACT_BACKEND=local`, shared `artifacts` volume); `docker-compose.s3.yml` adds MinIO from `cgr.dev/chainguard/minio` pinned by digest, and `docker-compose.prod.yml` uses the same image.
+
+Host: Windows 10 Pro, Docker 29.9.2, Docker Compose v5.6.1. No MinIO image was cached before the runs.
+
+| Command | Result |
+| :--- | :--- |
+| `docker compose up -d --build` | exit 0; `api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper` up; `/healthz` 200, `/readyz` `{"status": "ready"}`; both `api` and `worker` logged `operations bootstrap complete` |
+| `docker compose exec -T api pytest -q` (local backend) | `105 passed, 2 warnings in 12.76s` |
+| Local artifact round trip (write in `worker`, read in `api`) | `LocalArtifactStore b'hello-local'` |
+| `docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build` | exit 0; MinIO `RELEASE.2026-12-07T00-10-36Z` started; `api` and `worker` logged `s3 bucket ready: browser-agent` |
+| `docker compose -f docker-compose.yml -f docker-compose.s3.yml exec -T api pytest -q` (s3 backend) | `105 passed, 2 warnings in 12.17s` |
+| S3 artifact round trip in `api` | `S3ArtifactStore s3://browser-agent/2026/12/08/compose-check/text-abc11a5c75b0.txt 11 b'hello-minio'` |
+| `docker compose --env-file .env.production.example -f docker-compose.prod.yml config -q` | exit 0 |
+| `pytest -q` (host, Python 3.11.9) | `105 passed, 4 warnings in 11.79s` |
+| `python -m compileall src tests worker alembic` / `git diff --check` | exit 0 / no output |
+
+Known limits: the start-up logs still show the existing retry messages while PostgreSQL and Kafka come up (`database not ready (1/30)`, librdkafka `Connection refused`), which clear on their own. The production stack itself was not started. The pinned Chainguard digest must be refreshed by hand to get MinIO updates.
+
 ---
 
 ## 3. Real Browser End-to-End Verification (Playwright)

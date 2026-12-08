@@ -139,7 +139,7 @@ The **Operations Center** consolidates all governance, safety, and telemetry wor
 
 ### 1. Run with Docker Compose (Recommended)
 
-Clone the repository and spin up the complete production-grade stack (API, Worker, PostgreSQL, Kafka, Redis, MinIO):
+Clone the repository and spin up the stack (API, Worker, PostgreSQL, Kafka, Redis; artifacts on a shared local volume):
 
 ```bash
 # Clone the repository
@@ -151,6 +151,9 @@ cp .env.example .env
 
 # Build and start services
 docker compose up -d --build
+
+# Optional: S3 artifact backend with MinIO
+# docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
 ```
 
 Access the Operations Center at:

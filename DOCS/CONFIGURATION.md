@@ -55,7 +55,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `RELIABILITY_STORE` | `redis` | Reliability backend store (`redis` or `memory`). |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | Kafka broker bootstrap list. |
 | `DLQ_TOPIC` | `agent.tasks.dlq` | Dead Letter Queue topic for permanently failed tasks. |
-| `ARTIFACT_BACKEND` | `s3` | Artifact storage driver (`local` or `s3`). |
+| `ARTIFACT_BACKEND` | `local` | Artifact storage driver (`local` or `s3`). The local Compose stack uses `local` (shared `artifacts` volume); `docker-compose.s3.yml` and the production Compose file use `s3`. |
 | `ARTIFACT_BASE_PATH` | `/data/artifacts` | Filesystem root path when using local artifact storage. |
 | `MINIO_ENDPOINT` | `minio:9000` | S3-compatible object storage endpoint. |
 | `MINIO_ACCESS_KEY` | `minio` | S3 storage access key ID. |
@@ -145,6 +145,12 @@ To inspect hardened production Compose configurations:
 docker compose --env-file .env.production.example -f docker-compose.prod.yml config
 ```
 
+To run the local stack with the S3 artifact backend (MinIO) instead of local volume storage:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
+```
+
 Baseline production hardening checks:
 - `APP_ENV=production`
 - `AUTH_MODE=jwks` with `AUTH_LOCAL_TOKENS_ENABLED=false`
@@ -165,4 +171,4 @@ Baseline production hardening checks:
 | `postgres` | 5432 | Relational database (Tasks, Schedules, Audit Logs) |
 | `redis` | 6379 | Reliability store, rate limiter, and distributed locks |
 | `kafka` | 9092 | Distributed task event bus (`high`, `queued`, `batch`, `dlq`) |
-| `minio` | 9000, 9001 | S3-compatible artifact storage backend |
+| `minio` | 9000, 9001 | S3-compatible artifact storage backend. Not in the default stack: added by `docker-compose.s3.yml` (local) and present in `docker-compose.prod.yml`. Image: Chainguard's MinIO build pinned by digest, because `minio/minio` and `quay.io/minio/minio` no longer allow anonymous pulls. |

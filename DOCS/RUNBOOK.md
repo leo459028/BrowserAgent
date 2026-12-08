@@ -11,6 +11,8 @@ Initialize environment configurations and spin up the containerized architecture
 ```bash
 cp .env.example .env
 docker compose up -d --build
+# With the S3 artifact backend (MinIO):
+# docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
 ```
 
 Execute Alembic database migrations:

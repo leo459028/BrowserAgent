@@ -67,7 +67,7 @@ Docker Compose spins up:
 - **PostgreSQL**: System of record for tasks, schedules, and audit trails.
 - **Redis**: Reliability backend, rate limiting, and distributed leasing locks.
 - **Kafka**: Multi-priority event streaming bus (`high`, `queued`, `batch`, `dlq`).
-- **MinIO**: S3-compatible object storage backend.
+- **Artifacts**: a shared `artifacts` volume (`ARTIFACT_BACKEND=local`). For the S3 backend add MinIO with `docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build`.
 - **API**: FastAPI Control plane and Operations Center at `http://localhost:8000/operations`.
 - **Worker**: Asynchronous Kafka consumer and Playwright runner fleet.
 
@@ -78,5 +78,5 @@ Docker Compose spins up:
 The bootstrap script performs essential initialization:
 1. Executes database schema migrations via SQLAlchemy/Alembic.
 2. Seeds default development tenant and user credentials (`ops@example.com`, etc.).
-3. Verifies or creates the MinIO/S3 artifact bucket (`browser-agent`).
+3. Verifies or creates the MinIO/S3 artifact bucket (`browser-agent`) when `ARTIFACT_BACKEND=s3`.
 4. Pre-creates Kafka topics when `BOOTSTRAP_KAFKA_TOPICS=true`.
