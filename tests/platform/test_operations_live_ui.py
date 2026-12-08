@@ -267,3 +267,16 @@ def test_failed_approval_lookup_is_named_not_shown_as_idle():
         assert page.locator("#btn-approve-action").is_disabled()
         assert page.locator("#btn-deny-action").is_disabled()
         browser.close()
+
+
+def test_unavailable_message_clears_when_the_lookup_works_again():
+    with sync_playwright() as p:
+        browser, page, state = open_approval_page(p)
+        page.evaluate("currentTaskId = 't1'")
+        page.evaluate("document.getElementById('action-approval-message').textContent = "
+                      "'Approval state unavailable: 503'")
+        state["pending"] = {"pending": False}
+        page.evaluate("refreshActionApproval('t1')")
+        assert page.locator("#action-approval-message").inner_text() == ""
+        assert "No action is waiting for approval." in page.locator("#action-approval-panel").inner_text()
+        browser.close()

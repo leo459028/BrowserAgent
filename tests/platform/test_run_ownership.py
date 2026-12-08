@@ -117,39 +117,39 @@ def test_sink_raises_run_superseded_when_run_id_changed(db, seed_task):
         sink.close()
 
 
+def _after_second_action_requested(monkeypatch, hook):
+    """Call hook() once, right after the sink has committed the second step's action.requested event."""
+    original = SqlAlchemyEventSink.emit
+    seen = {"requested": 0}
+
+    async def emit(self, ev):
+        await original(self, ev)
+        if ev.type == "action.requested":
+            seen["requested"] += 1
+            if seen["requested"] == 2:
+                hook()
+
+    monkeypatch.setattr(SqlAlchemyEventSink, "emit", emit)
+
+
 def test_superseded_run_leaves_the_task_untouched(db, seed_task, site, monkeypatch):
-    plan = [goto(site), {"action": "wait", "ms": 1500}, {"action": "wait", "ms": 1500}]
+    plan = [goto(site), {"action": "wait", "ms": 300}, {"action": "wait", "ms": 300}]
     task_id = seed_task(db, plan=plan)
     use_plan(monkeypatch, plan)
-    errors = []
 
-    def reaper():
-        try:
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                with db() as s:
-                    step = s.execute(select(models.TaskStep).where(
-                        models.TaskStep.task_id == task_id, models.TaskStep.step_no == 2)).scalar_one_or_none()
-                    if step is not None and step.status == "running":
-                        break
-                time.sleep(0.05)
-            with db() as s:
-                task = s.get(models.Task, task_id)
-                metadata = dict(task.metadata_ or {})
-                metadata["reliability"] = {k: v for k, v in (metadata.get("reliability") or {}).items()
-                                           if k != "run_id"}
-                task.metadata_ = metadata
-                task.status = "queued"
-                s.commit()
-        except Exception as exc:  # surfaced by the main thread
-            errors.append(exc)
+    def reaper():  # what the reaper does to a lost run: drop its run_id and requeue the task
+        with db() as s:
+            task = s.get(models.Task, task_id)
+            metadata = dict(task.metadata_ or {})
+            metadata["reliability"] = {k: v for k, v in (metadata.get("reliability") or {}).items()
+                                       if k != "run_id"}
+            task.metadata_ = metadata
+            task.status = "queued"
+            s.commit()
 
-    thread = threading.Thread(target=reaper)
-    thread.start()
+    _after_second_action_requested(monkeypatch, reaper)
     with pytest.raises(RunSuperseded):
         run(db, task_id, site)
-    thread.join()
-    assert errors == []
     with db() as s:
         task = s.get(models.Task, task_id)
         assert task.status == "queued" and task.completed_at is None
@@ -183,24 +183,13 @@ def test_lock_loss_ends_the_run_as_superseded(db, seed_task, site, monkeypatch):
 
 
 def test_lock_loss_during_the_run_aborts_it_as_superseded(db, seed_task, site, monkeypatch):
-    plan = [goto(site), {"action": "wait", "ms": 1500}, {"action": "wait", "ms": 1500}]
+    plan = [goto(site), {"action": "wait", "ms": 300}, {"action": "wait", "ms": 300}]
     task_id = seed_task(db, plan=plan)
     use_plan(monkeypatch, plan)
     lost = threading.Event()
-
-    def lose_lock():
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if any(s.step_no == 2 and s.status == "running" for s in all_steps(db, task_id)):
-                break
-            time.sleep(0.05)
-        lost.set()
-
-    thread = threading.Thread(target=lose_lock)
-    thread.start()
+    _after_second_action_requested(monkeypatch, lost.set)
     with pytest.raises(RunSuperseded):
         run(db, task_id, site, lock_lost=lost)
-    thread.join()
     with db() as s:
         assert s.get(models.Task, task_id).status == "executing"
     actions = audit_actions(db, task_id)

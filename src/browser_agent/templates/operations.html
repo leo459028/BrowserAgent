@@ -2077,6 +2077,8 @@
       try {
         const data = await getJson(`/v1/tasks/${taskId}/action-approval`, {}, "approver");
         if (currentTaskId && currentTaskId !== taskId) return;  // another task was selected meanwhile
+        const message = $("action-approval-message");
+        if (message.textContent.startsWith("Approval state unavailable")) message.textContent = "";
         renderActionApproval(taskId, data);
       } catch (e) {
         if (currentTaskId && currentTaskId !== taskId) return;
