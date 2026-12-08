@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Governed Index</title></head>
+<body>
+  <h1>Index</h1>
+  <a id="out" href="{{BLOCKED}}/page2.html">Outbound link</a>
+  <a id="redir" href="/redirect-out">Redirect link</a>
+  <a id="next" href="/page2.html">Next page</a>
+  <a id="popup" href="{{BLOCKED}}/page2.html" target="_blank">Popup link</a>
+  <label>User <input id="user" name="user"></label>
+  <label>Password <input id="pass" type="password" name="pass"></label>
+  <select id="color"><option value="red">red</option><option value="green">green</option></select>
+  <button id="go" type="button">Go</button>
+  <button id="submit" type="button">Submit order</button>
+  <p id="leak">token Bearer abcdefghijklmnop12345</p>
+  <iframe id="f" src="/frame.html" title="frame"></iframe>
+</body>
+</html>

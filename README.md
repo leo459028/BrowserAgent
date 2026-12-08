@@ -232,13 +232,56 @@ curl -X POST http://localhost:8000/v1/tasks/matrix \
 
 ---
 
+## Use as a Library (`browser_guard`)
+
+The governance layer is also available as an importable Python package, `browser_guard`, that runs with **no Docker, database, Redis or Kafka**. It wraps your own Playwright automation: one `GovernedSession` owns a browser context, installs context-wide guards (domain allowlist on every navigation, DLP mask before first paint, service workers blocked) and sends every action through one gate (control, budget, policy, approval, execute, record), emitting a redacted event log as it happens.
+
+```bash
+pip install -e .                       # core dependencies only: playwright, cryptography
+playwright install chromium firefox webkit
+python examples/governed_session_demo.py   # prints the recorded event log; exit code 0
+```
+
+```python
+import asyncio
+from browser_guard import (ApprovalOutcome, CallbackApprovalGate, GovernedSession, Rule,
+                           RulePolicy, SessionConfig)
+
+async def approve(request, decision, state):
+    return ApprovalOutcome(True, approver="me")
+
+async def main():
+    config = SessionConfig(
+        allow_domains=["example.com"],                       # [] denies all, ["*"] allows all
+        policy=RulePolicy([Rule("pay", "require_approval", kind="click", text_matches=r"(?i)submit|pay")]),
+        approval_gate=CallbackApprovalGate(approve),         # default gate denies
+    )
+    async with GovernedSession.open(config) as gs:
+        await gs.goto("https://example.com/login")
+        await gs.fill("#user", "alice")
+        await gs.fill("#pass", "s3cret", secret=True)        # never recorded
+        await gs.click("button[type=submit]")                # rule -> approval gate
+        obs = await gs.observe()                             # redacted, untrusted=True
+
+asyncio.run(main())
+```
+
+`gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and every later event carries `action_level_governed: false`, while the context-level guards keep applying to browser navigations (not to `page.request` API calls or WebSockets). See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
+
+> **Status:** Phase 1 (the standalone core) is delivered. The platform worker does **not** run on `browser_guard` yet; that is Phase 2. The core's public API is unstable until then.
+
+---
+
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **20 modules and 105 tests** covering authentication, cryptographic storage, Kafka flows, Playwright execution, and UI rendering:
+BrowserAgent includes a comprehensive automated test suite consisting of **44 modules and 226 tests** (including 14 `browser_guard` core modules with 121 tests under `tests/core/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering and the governed session core:
 
 ```bash
 # Execute full test suite
 pytest -q
+
+# Core library tests only (real Chromium, Firefox and WebKit against a local site)
+pytest tests/core -q
 
 # Run Python compilation verification
 python -m compileall src tests worker alembic

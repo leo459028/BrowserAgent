@@ -123,6 +123,26 @@ Playwright `storage_state` captures live authentication cookies and `localStorag
 
 ---
 
+## Governed Session Core (`browser_guard`) Defaults
+
+The core library (Phase 1; the platform does not use it yet) is fail-closed by default:
+
+| Area | Default behaviour |
+| :--- | :--- |
+| Domain allowlist | `allow_domains` is required. An empty list **denies every navigation**; allowing all hosts requires the explicit value `["*"]`. Matching is exact host or subdomain, case-insensitive. Only `http`, `https` and `about:blank` are navigable (`file:`, `data:`, `javascript:` raise `NavigationBlocked`). |
+| Navigation enforcement | Context-wide: main frame, sub-frames, popups, redirect hops, raw page navigation and human clicks. Blocked navigations are cancelled (`204`) without any request reaching the disallowed host, and recorded as `navigation.blocked` (with `main_frame`). Each redirect `Location` is resolved to a canonical absolute URL before the check and the browser is handed only that URL; ambiguous values (backslashes, whitespace or control characters, userinfo, non-ASCII or percent-encoded hosts, invalid ports) are blocked. Subresources are unrestricted unless `subresources="allowlist"`. Service workers are blocked. **Not covered** by the route guard: Playwright API requests (`page.request`, `context.request`) made through `raw_page()`, and WebSocket connections. |
+| Approval | A `require_approval` decision with no configured gate is **denied** (`DenyApprovalGate`). An approval that times out is a denial (`ApprovalTimeout`). |
+| Policy errors | A policy that raises or returns an invalid value counts as `deny`. |
+| Audit sink | If an event cannot be recorded, the action does not run and `AuditUnavailable` is raised (`audit_failure="block"`). `"warn"` must be chosen explicitly. |
+| Secrets | Arguments flagged secret (`fill(..., secret=True)`), text typed by a human operator and the current values of text-like masked fields are replaced by `[SECRET]` in every event, error message, extracted text, observation and HTML artifact of the session (values shorter than 4 characters are hidden only in their own request, so they cannot turn ordinary words into placeholders); identifiers and enumerations in event payloads (`request_id`, `kind`, `verdict`, `source`, `status`, ...) are never rewritten. Regex rules (bearer, API key, card, SSN, password key-value, JWT) also apply. |
+| DLP mask | CSS blur installed by context init script in every document and frame before first paint. It protects pixels (screenshots, video, live frames), not DOM values. |
+| Recording | Video and Playwright tracing are **off by default**. A trace contains unredacted action arguments, DOM snapshots and network bodies, so it is always written with `unredacted: true`; the secret guarantees above do not cover traces. |
+| Human takeover | Human actions are recorded (`human.action`) and bound by the context guards, but `RulePolicy` rules are **not** evaluated for them. A pause that times out aborts the session. |
+| Session vault | AES-256-GCM envelope encryption with the scope as AAD. `LocalKmsProvider` requires a key of exactly 32 bytes (no padding or truncation); unencrypted or undecryptable entries raise `VaultError`; a `use_session` that cannot be loaded stops the session from opening. Entries written by the platform with a valid 32-byte local key still decrypt; entries written under a padded key or the platform's mock keys do not (no legacy path). |
+| `raw_page()` | Allowed but flagged: `raw.accessed` is recorded and every later event carries `action_level_governed: false`; only context-level guards apply to raw use. |
+
+---
+
 ## Production Security Checklist
 
 - [ ] Do not use default `APP_SECRET_KEY` in production environments.

@@ -1,6 +1,77 @@
 # Automated & End-to-End Test Report (v1.4.2)
 
-*Last Updated: 2026-10-13 (v1.4.2 Open Source Release)*
+*Last Updated: 2026-12-08 (v1.4.2 + `browser_guard` core library, Phase 1)*
+
+---
+
+## 0. `browser_guard` Core Library (Phase 1) — 2026-12-08
+
+Host: Windows 10 Pro, Python 3.11.9, Playwright 1.62.0 (Chromium, Firefox 153.0 build `firefox-1538`, WebKit 26.5 build `webkit-2336`), pytest 9.0.3, pytest-asyncio 1.3.0. Branch `feat/browser-guard-core`. No Docker, database, Redis or Kafka running for these runs.
+
+### Core tests on three engines
+```powershell
+pytest tests/core -q
+```
+**Output** (final run, after the review fix pass):
+```text
+........................................................................ [ 59%]
+.................................................                        [100%]
+121 passed in 254.05s (0:04:14)
+```
+Per engine (same code, filtered runs):
+
+| Selection | Command | Result |
+| :--- | :--- | :--- |
+| Chromium-parametrised tests | `pytest tests/core -q -k chromium` | `54 passed, 67 deselected` |
+| Firefox (`all_engines` tests) | `pytest tests/core -q -m all_engines -k firefox` | `14 passed, 107 deselected` |
+| WebKit (`all_engines` tests) | `pytest tests/core -q -m all_engines -k webkit` | `14 passed, 107 deselected` |
+| Browser-free unit tests | (remainder) | 39 |
+
+The `all_engines` tests cover click-through, redirect and allowed navigation, redirect `Location` parser tricks, allowed redirects, DLP mask at first paint in page and iframe, live action events with real durations, redacted observations, masked field values, and pause / human action / resume.
+
+### Whole suite (platform + core)
+```powershell
+pytest -q
+```
+**Output**:
+```text
+226 passed, 4 warnings in 254.27s (0:04:14)
+```
+**Verdict: 226 passed across 44 modules (30 platform, 14 core), 0 failed.** The 105 platform tests are unchanged and still pass; no existing test file was modified.
+
+### Compilation, whitespace, demo
+```powershell
+python -m compileall src tests worker alembic   # exit code 0
+git diff --check                                # exit code 0, no output
+python examples/governed_session_demo.py        # exit code 0
+```
+Demo output (abridged): `approval requested for click #submit (rule submit-needs-approval matched) -> approved`, an observation showing `Bearer [REDACTED_TOKEN]` and `button "Order placed"`, the screenshot path, and 25 events from `1 session.started` to `25 session.ended`, including `13 navigation.blocked`, `17 approval.requested` and `18 approval.resolved`. `demo-password` does not occur in `scratch/browser_guard_demo/events.jsonl` (checked: `False`).
+
+### Docker Compose
+Docker Desktop was running (server 29.9.2), but `docker compose up -d --build` failed before any container started: `pull access denied for minio/minio, repository does not exist or may require 'docker login'`, and the Kafka/ZooKeeper image pulls were interrupted with it. **No container test result is recorded for this phase.** The compose file is unchanged by this phase; the image source for MinIO needs attention separately.
+
+### Behaviour found and fixed while testing (real engine behaviour)
+- Playwright does not route redirect hops again: Chromium followed a `302` from an allowed host to the disallowed host. The guard now fetches each checked navigation with redirects off and checks every `Location`.
+- An aborted navigation made Chromium replace the page with `chrome-error://chromewebdata/`. Blocked navigations are now answered with `204 No Content`, which browsers cancel while keeping the current page; a popup whose first navigation is blocked does not open in Chromium.
+- `Locator.aria_snapshot` prints input values in plain text, including password fields. Values of masked fields are now treated as secrets for observations and HTML artifacts.
+- Firefox does not re-run init scripts when a same-origin iframe document reuses the window of its initial `about:blank` document; the DLP mask is now also installed from a window-level `DOMContentLoaded` listener.
+
+### Final whole-branch review and fix pass
+A fresh reviewer read the whole branch. Fixed, each with a test that failed first:
+- **Critical:** a redirect `Location` that Python's parser and the browser read differently (`/\host`, `http://blocked\@allowed/`) let a navigation leave the allowlist on Chromium and Firefox. Locations are now resolved to a canonical absolute URL, ambiguous or malformed values are blocked, and the browser only receives the canonical URL.
+- WebKit could not follow any redirect (`Cannot fulfill with redirect status`); the guard now follows the chain itself there.
+- A blocked third-party iframe made `goto` raise `NavigationBlocked`; only blocked main-frame navigations of the session page do now.
+- A short value (a one-letter human input, a checkbox's `on`) was replaced inside structural event fields (`verdict`, `source`); structural fields are now never rewritten, session-wide secrets need 4+ characters, and checkbox-like inputs are skipped.
+- `from browser_guard import GovernedSession, SessionConfig, RulePolicy` now works; every event after `raw_page()` carries `action_level_governed: false`; malformed URLs raise `NavigationBlocked`.
+Smaller review notes (human `press` keys recorded verbatim, non-string action results not redacted, healing `candidate_text`, exception `__context__`, non-atomic file vault writes and others) are left for a later change.
+
+### Known limits
+- The platform (`browser_agent`, worker, `/operations`) does not run on `browser_guard` yet (Phase 2).
+- The route guard does not see Playwright API requests made through `raw_page()` (`page.request`) or WebSockets.
+- On WebKit a redirected document keeps its original URL (the guard follows the redirect chain itself).
+- Guard-fulfilled navigations are buffered in full, and Chromium treats a fulfilled document as a public address space, so such pages cannot reach loopback or private-network addresses (Private Network Access).
+- In a Firefox same-origin iframe the mask is applied at `DOMContentLoaded` of that frame rather than before parsing.
+- Playwright traces are unredacted by design and marked `unredacted: true`.
 
 ---
 

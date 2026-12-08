@@ -14,6 +14,7 @@ This platform integrates an API control plane, asynchronous worker fleet, crypto
 - **v1.2**: Added the Scheduled Tasks dispatching engine (5-field Cron parsing, distributed Redis lease locks, anti-reentrancy policies), Session Vault (Playwright `storage_state` browser credential governance, automated cross-task injection, one-click revocation), full-motion WebM video recording and playback, OpenTelemetry OTLP batch export (background asynchronous span streaming to APMs), and production Kubernetes manifests (`deploy/k8s/`) with KEDA Kafka autoscaling blueprints.
 - **v1.3**: Added Enterprise OIDC Authorization Code Flow (PKCE, state validation, HttpOnly `ba_session` cookies, frontend SSO login), Session Vault KMS envelope encryption (Local, AWS KMS, and HashiCorp Vault drivers with AES-256-GCM and tenant isolation), Heuristic DOM Selector Self-Healing (semantic, text, and structural similarity fallback cascade), multi-priority weighted queues (`agent.tasks.high`, `agent.tasks.queued`, `agent.tasks.batch`), live browser WebSocket frame broadcasting (`WS /v1/tasks/{id}/live-stream`), online task abortion (`POST /v1/tasks/{id}/abort`), and Enterprise Helm 3 Chart packages with ArgoCD GitOps blueprints.
 - **v1.4**: Introduced Bidirectional Remote Takeover & HITL (reverse control channel, execution pausing, remote mouse/keyboard injection, human intervention audit tracking), Cross-Browser Matrix Execution Engine (Chromium, Firefox, and WebKit multi-engine dispatch and aggregated comparison), Zero-Trust Dynamic DLP (CSS blur masking on password fields, Bearer token/API key regex redaction, recursive metadata scrubbing), Multi-Cluster Federation & Failover (distributed heartbeat leases, leader election, split-brain protection, `/v1/ops/federation/re-election`), and Operations Center v1.4 UI enhancements.
+- **`browser_guard` core (Phase 1, on top of v1.4.2)**: Governance extracted into an importable, infrastructure-free library (`src/browser_guard/`): one action gate, context-level allowlist and DLP guards, live redacted event log, human control, session vault. The platform does not run on it yet; Phase 2 (v1.5.0) moves the worker onto it.
 - **v1.4.2 (Current)**: Open Source release and internationalization. Completed open-source governance compliance (Apache-2.0 License, Contributing Guidelines, Code of Conduct, Security Vulnerability Disclosure Policy, GitHub Issue & PR templates), hardened `.env.example`, English documentation suite, and alignment with OpenAI Codex for Open Source requirements.
 
 ---
@@ -35,7 +36,9 @@ This platform integrates an API control plane, asynchronous worker fleet, crypto
 | **[ROADMAP.md](./ROADMAP.md)** | Historical milestone evolution and future platform roadmap. |
 | **[DEVELOPMENT.md](./DEVELOPMENT.md)** | Local development environment setup, mock backends, and test suite execution. |
 | **[manual_test.md](./manual_test.md)** | End-to-end Operations Center manual test guide, checklist, and verification scripts. |
-| **[TEST_REPORT.md](./TEST_REPORT.md)** | Verified test execution reports (105 tests across 20 modules), real-browser runs, and Docker benchmarks. |
+| **[TEST_REPORT.md](./TEST_REPORT.md)** | Verified test execution reports (226 tests across 44 modules, including the `browser_guard` core on three engines), real-browser runs, and Docker benchmarks. |
+| **[superpowers/specs/2026-12-08-governed-session-core-design.md](./superpowers/specs/2026-12-08-governed-session-core-design.md)** | Design of the governed session core (`browser_guard`) and the platform migration (Phase 2). |
+| **[superpowers/plans/2026-12-08-browser-guard-core.md](./superpowers/plans/2026-12-08-browser-guard-core.md)** | Implementation plan for Phase 1 (the standalone core library). |
 
 ---
 

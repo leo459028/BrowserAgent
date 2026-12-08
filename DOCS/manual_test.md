@@ -27,6 +27,32 @@ http://127.0.0.1:8000/operations
 
 ---
 
+## Core Library Verification (no Docker)
+
+The `browser_guard` core library needs no containers. From the repository root:
+
+```powershell
+pip install -r requirements.txt
+playwright install chromium firefox webkit
+python examples/governed_session_demo.py
+```
+
+The command must exit with code `0` and print:
+- an approval line for `click #submit` ending in `-> approved`;
+- the observation snapshot, in which the support token appears as `Bearer [REDACTED_TOKEN]` and the button reads `Order placed`;
+- `screenshot:` followed by a PNG path under `scratch/browser_guard_demo/artifacts/`;
+- the numbered event list, starting with `session.started`, ending with `session.ended`, and containing `navigation.blocked` (the outbound link to `127.0.0.1`) and `approval.requested` / `approval.resolved`.
+
+Then confirm the secret never reached the log (expected output: `False`):
+
+```powershell
+Select-String -Path scratch/browser_guard_demo/events.jsonl -Pattern "demo-password" -Quiet
+```
+
+Optionally run the demo on another engine (`--engine firefox`, `--engine webkit`) and the core tests (`pytest tests/core -q`).
+
+---
+
 ## Navigation Bar & Health Badges Overview
 
 Upon loading the page, the top navigation bar displays essential platform badges:
@@ -168,6 +194,7 @@ Upon loading the page, the top navigation bar displays essential platform badges
 - [ ] Trace inspector renders hierarchical span trees from Trace IDs.
 - [ ] RBAC enforcement restricts unauthorized actions across roles (`creator`, `approver`, `operator`, `admin`).
 - [ ] Dead Letter Queue supports individual replay, bulk replay, and quarantine.
+- [ ] `python examples/governed_session_demo.py` exits `0`, shows `navigation.blocked` and `approval.resolved`, and `events.jsonl` does not contain `demo-password`.
 
 ---
 
