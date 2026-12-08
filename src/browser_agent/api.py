@@ -101,10 +101,25 @@ DEFAULT_TASK_PAYLOAD = {
 def healthz():
     return {"status": "ok"}
 
+def configuration_checks(settings) -> tuple[dict, list[str]]:
+    """Configuration that keeps the API serving but needs an operator: reported as degraded."""
+    checks: dict = {}
+    warnings: list[str] = []
+    if hasattr(settings, "allowlist_domains"):
+        domains = settings.allowlist_domain_set
+        allow_all = "*" in domains
+        ready = bool(domains)
+        checks["allowlist"] = {"ready": ready, "domains_count": len(domains), "allow_all": allow_all}
+        if not ready:
+            warnings.append("ALLOWLIST_DOMAINS is empty: all navigation is blocked")
+    return checks, warnings
+
+
 @router.get("/readyz")
 def readyz(session: Session = Depends(get_session)):
     session.execute(select(1))
-    return {"status": "ready"}
+    checks, warnings = configuration_checks(get_settings())
+    return {"status": "degraded" if warnings else "ready", "checks": checks, "warnings": warnings}
 
 @router.get("/metrics")
 def metrics(actor: ActorContext = Depends(require_roles("operator", "admin"))):
@@ -170,6 +185,9 @@ def operations_readiness(
     artifact_backend = settings.artifact_backend.lower()
     if settings.auth_mode.lower() == "jwks" and not getattr(settings, "auth_jwks_url", "") and not getattr(settings, "auth_oidc_issuer_url", ""):
         warnings.append("AUTH_JWKS_URL or AUTH_OIDC_ISSUER_URL is not configured")
+    config_checks, config_warnings = configuration_checks(settings)
+    checks.update(config_checks)
+    warnings.extend(config_warnings)
     checks.update({
         "database": {"ready": db_ready},
         "reliability": reliability_status,

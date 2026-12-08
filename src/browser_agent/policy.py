@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from browser_guard.guards import navigation_allowed
+from browser_guard.policy import host_allowed
 
 from .config import get_settings
 
@@ -17,10 +18,12 @@ def evaluate_task_policy(task: dict) -> PolicyDecision:
     metadata = task.get("metadata", {}) or {}
     domains = metadata.get("domains", [])
 
-    if any(d not in settings.allowlist_domain_set for d in domains):
+    # Same semantics as the browser guard: subdomains of a listed domain pass, "*" allows
+    # everything, an empty allowlist allows nothing.
+    allowlist = sorted(settings.allowlist_domain_set)
+    if any(not host_allowed(str(d), allowlist) for d in domains):
         return PolicyDecision(False, "domain not allowlisted", False)
 
-    allowlist = sorted(settings.allowlist_domain_set)
     plan = metadata.get("plan")
     for step in plan if isinstance(plan, list) else []:
         if isinstance(step, dict) and step.get("action") == "goto":
