@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from browser_agent.config import get_settings
 from browser_agent.db import get_session_factory
+from browser_agent.execution.fencing import RunSuperseded
 from browser_agent.kafka import get_bus
 from browser_agent.metrics import TASK_DLQ
 from browser_agent.reliability import get_reliability_store
@@ -114,24 +115,39 @@ def main():
         finally:
             session.close()
 
+_LOCK_OWNER_SUFFIX = uuid.uuid4().hex[:12]
+
+
+def lock_owner() -> str:
+    """The task-lock owner of this process: two workers sharing WORKER_SERVICE_ID still differ."""
+    return f"{get_settings().worker_service_id}:{_LOCK_OWNER_SUFFIX}"
+
+
 def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, backoff_seconds: float = 1.0):
     settings = get_settings()
     max_attempts = max_attempts or settings.max_task_retries
     worker_id = settings.worker_service_id
     worker_actor = f"service:{worker_id}"
+    owner = lock_owner()
     lock_key = f"task:{task_id}"
     store = get_reliability_store(settings)
-    if not store.acquire_lock(lock_key, worker_id, settings.task_lock_ttl_seconds):
-        logger.info("task lock already held", extra={"task_id": str(task_id), "worker_id": worker_id})
+    if not store.acquire_lock(lock_key, owner, settings.task_lock_ttl_seconds):
+        logger.info("task lock already held", extra={"task_id": str(task_id), "worker_id": owner})
         return
 
     started = time.monotonic()
     last_error = None
-    heartbeat = _start_lock_heartbeat(store, lock_key, worker_id, settings.task_lock_ttl_seconds)
+    heartbeat = _start_lock_heartbeat(store, lock_key, owner, settings.task_lock_ttl_seconds)
+    lost = heartbeat[1] if heartbeat is not None else None
     try:
         for attempt in range(1, max_attempts + 1):
             try:
-                run_task(task_id, mark_failed_on_error=False, attempt=attempt)
+                run_task(task_id, mark_failed_on_error=False, attempt=attempt, lock_lost=lost)
+                return
+            except RunSuperseded as exc:
+                # Another owner (a recovery, a new run) has the task: no retry, no failure, no DLQ.
+                logger.warning("task run superseded", extra={"task_id": str(task_id), "attempt": attempt,
+                                                             "error": str(exc)})
                 return
             except Exception as exc:
                 last_error = exc
@@ -155,28 +171,36 @@ def _run_task_with_retries(task_id: uuid.UUID, max_attempts: int | None = None, 
         raise final_error
     finally:
         if heartbeat is not None:
-            heartbeat.set()
-        store.release_lock(lock_key, worker_id)
+            heartbeat[0].set()
+        store.release_lock(lock_key, owner)
 
 
-def _start_lock_heartbeat(store, lock_key: str, owner: str, ttl_seconds: int) -> threading.Event | None:
-    """Renew the task lock every ttl/3 seconds (at least 1) until the returned event is set."""
+def _start_lock_heartbeat(
+    store, lock_key: str, owner: str, ttl_seconds: int
+) -> tuple[threading.Event, threading.Event] | None:
+    """Renew the task lock every ttl/3 seconds (at least 1) until ``stop`` is set.
+
+    Returns (stop, lost); ``lost`` is set the first time ``extend_lock`` reports the lock is not ours.
+    """
     extend = getattr(store, "extend_lock", None)
     if extend is None:
         return None
     stop = threading.Event()
+    lost = threading.Event()
     interval = max(ttl_seconds / 3, 1)
 
     def beat() -> None:
         while not stop.wait(interval):
             try:
                 if not extend(lock_key, owner, ttl_seconds):
-                    logger.warning("task lock lost", extra={"lock_key": lock_key, "worker_id": owner})
+                    if not lost.is_set():
+                        logger.warning("task lock lost", extra={"lock_key": lock_key, "worker_id": owner})
+                    lost.set()
             except Exception as exc:
                 logger.warning("task lock renewal failed", extra={"lock_key": lock_key, "error": str(exc)})
 
     threading.Thread(target=beat, name=f"lock-heartbeat-{lock_key}", daemon=True).start()
-    return stop
+    return stop, lost
 
 
 def _dlq_payload(settings, task_id: uuid.UUID, worker_id: str, attempts: int, exc: Exception) -> dict:

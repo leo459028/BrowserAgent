@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from .config import get_settings
 from .evaluator import evaluate_execution
 from .execution.artifacts import AsyncArtifactStore
 from .execution.event_sink import SqlAlchemyEventSink
+from .execution.fencing import LockGuardedControl, RunSuperseded, new_run_id, owns_run
 from .execution.session_run import RunOutcome, run_governed
 from .execution.steps import StepTracker
 from .execution.vault import build_session_vault
@@ -51,6 +53,7 @@ class TaskRunner:
         control=None,
         frame_sink=None,
         attempt: int = 1,
+        lock_lost: threading.Event | None = None,
     ):
         self.session = session
         self.settings = settings or get_settings()
@@ -64,9 +67,11 @@ class TaskRunner:
         self.session_factory = session_factory or sessionmaker(
             bind=session.get_bind(), autoflush=False, autocommit=False, future=True
         )
-        self.control = control
+        # With a lock_lost flag the session receives an abort (reason lock_lost) once the worker loses the task lock.
+        self.control = LockGuardedControl(control, lock_lost) if lock_lost is not None else control
         self.frame_sink = frame_sink
         self.attempt = attempt
+        self.lock_lost = lock_lost
 
     # ----------------------------------------------------------------- planning
 
@@ -159,8 +164,9 @@ class TaskRunner:
         set_task_status_with_audit(self.session, task, "executing", action="task.execution_started",
                                    actor=self.worker_actor, payload={"attempt": self.attempt})
         task.started_at = datetime.now(timezone.utc)
+        run_id = new_run_id()
         metadata = dict(task.metadata_ or {})
-        metadata["reliability"] = {**(metadata.get("reliability") or {}), "attempt": self.attempt}
+        metadata["reliability"] = {**(metadata.get("reliability") or {}), "attempt": self.attempt, "run_id": run_id}
         task.metadata_ = metadata
         self.session.add(task)
         step_ids: dict[int, uuid.UUID] = {}
@@ -177,7 +183,7 @@ class TaskRunner:
         sink = SqlAlchemyEventSink(
             self.session_factory, task_id=task.id, tenant_id=task.tenant_id, actor=self.worker_actor,
             correlation_id=task.correlation_id, attempt=self.attempt, tracker=tracker, step_ids=step_ids,
-            backend=store.backend, trace_context=(task.metadata_ or {}).get("trace_context"),
+            backend=store.backend, trace_context=(task.metadata_ or {}).get("trace_context"), run_id=run_id,
         )
         config = self._session_config(task, sink, store)
         hub_tracker_owner = self.frame_sink if hasattr(self.frame_sink, "tracker") else None
@@ -192,6 +198,10 @@ class TaskRunner:
                 sink=sink,
                 tracker=tracker,
             ))
+        except Exception as exc:
+            # A sink that found the run superseded surfaces here as AuditUnavailable (audit_failure="block").
+            self._ensure_owner(task, run_id, cause=exc)
+            raise
         finally:
             sink.close()
             if self.control is not None and hasattr(self.control, "clear"):
@@ -199,8 +209,25 @@ class TaskRunner:
                     self.control.clear(str(task.id))
                 except Exception as exc:  # a stale command expires on its own (one hour)
                     logger.warning("task %s: control channel not cleared: %s", task.id, exc)
+        self._ensure_owner(task, run_id)
         self.session.expire_all()
         return self._finish(task, outcome, sink, config, started)
+
+    def _ensure_owner(self, task: models.Task, run_id: str, cause: BaseException | None = None) -> None:
+        """Raise RunSuperseded, after one task.stale_run_discarded audit row, when this run lost the task."""
+        if self.lock_lost is not None and self.lock_lost.is_set():
+            reason = "lock_lost"
+        else:
+            with self.session_factory() as s:
+                if owns_run(s, task.id, run_id):
+                    return
+            reason = "superseded"
+        with self.session_factory() as s:
+            write_audit(s, task.tenant_id, self.worker_actor, "task.stale_run_discarded", "task", str(task.id),
+                        {"run_id": run_id, "attempt": self.attempt, "reason": reason})
+            s.commit()
+        logger.warning("task %s: run %s discarded (%s)", task.id, run_id, reason)
+        raise RunSuperseded(f"task {task.id}: run {run_id} discarded ({reason})") from cause
 
     def _finish(self, task: models.Task, outcome: RunOutcome, sink: SqlAlchemyEventSink, config: SessionConfig,
                 started: float) -> dict:

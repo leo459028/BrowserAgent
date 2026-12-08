@@ -11,6 +11,7 @@ from browser_guard import SessionEvent
 from .. import models
 from ..audit import write_audit
 from ..tracing import Span, generate_span_id, get_trace_buffer
+from .fencing import RunSuperseded, owns_run
 from .steps import StepTracker
 
 __all__ = ["SqlAlchemyEventSink"]
@@ -52,8 +53,10 @@ class SqlAlchemyEventSink:
         step_ids: dict[int, uuid.UUID],
         backend: str,
         trace_context: dict | None = None,
+        run_id: str | None = None,
     ) -> None:
         self._session = session_factory()
+        self.run_id = run_id
         self.task_id = task_id
         self.tenant_id = tenant_id
         self.actor = actor
@@ -117,6 +120,9 @@ class SqlAlchemyEventSink:
     # ----------------------------------------------------------------- port
 
     async def emit(self, event: SessionEvent) -> None:
+        if self.run_id is not None and not owns_run(self._session, self.task_id, self.run_id):
+            self._session.rollback()
+            raise RunSuperseded(f"task {self.task_id}: run {self.run_id} no longer owns the task")
         payload = event.payload or {}
         request_id = self._request_id(event)
         bound = self.tracker.step_for(request_id)

@@ -145,7 +145,7 @@ def _settings(**update):
 def test_deterministic_failure_is_not_retried_or_sent_to_dlq(monkeypatch):
     calls, failed, dlq = [], [], []
 
-    def fake_run_task(task_id, mark_failed_on_error, attempt):
+    def fake_run_task(task_id, mark_failed_on_error, attempt, lock_lost=None):
         calls.append((task_id, mark_failed_on_error, attempt))
 
     monkeypatch.setattr(consumer, "run_task", fake_run_task)
@@ -160,7 +160,7 @@ def test_deterministic_failure_is_not_retried_or_sent_to_dlq(monkeypatch):
 def test_attempt_numbers_increase_across_retries(monkeypatch):
     seen = []
 
-    def fake_run_task(task_id, mark_failed_on_error, attempt):
+    def fake_run_task(task_id, mark_failed_on_error, attempt, lock_lost=None):
         seen.append(attempt)
         if attempt < 3:
             raise RuntimeError("browser crashed")
@@ -177,7 +177,7 @@ def test_lock_is_extended_while_a_task_runs(monkeypatch):
     task_id = uuid.uuid4()
     observed = []
 
-    def fake_run_task(tid, mark_failed_on_error, attempt):
+    def fake_run_task(tid, mark_failed_on_error, attempt, lock_lost=None):
         time.sleep(2.5)
 
     def probe():

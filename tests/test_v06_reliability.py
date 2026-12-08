@@ -109,7 +109,7 @@ def test_worker_final_failure_marks_dlq_and_publishes_event(monkeypatch):
     bus = _FakeBus()
     failed = []
 
-    def fail_task(received_task_id, mark_failed_on_error, attempt=1):
+    def fail_task(received_task_id, mark_failed_on_error, attempt=1, lock_lost=None):
         raise RuntimeError("browser crashed")
 
     monkeypatch.setattr(consumer, "get_reliability_store", lambda settings=None: store, raising=False)
