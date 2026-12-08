@@ -32,6 +32,11 @@ def test_dlq_panel_has_the_recover_stuck_tasks_button():
     assert '"/v1/ops/tasks/recover-stuck"' in html
 
 
+def test_register_built_in_skills_lists_select_and_wait_for():
+    html = TestClient(create_app()).get("/operations").text
+    assert 'name: "browser.select"' in html and 'name: "browser.wait_for"' in html
+
+
 def test_live_panel_fetches_a_ticket_and_names_the_refusal():
     html = TestClient(create_app()).get("/operations").text
     assert "/live-stream/ticket" in html and "Live stream not authorised" in html

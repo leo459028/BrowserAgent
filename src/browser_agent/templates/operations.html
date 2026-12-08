@@ -1050,6 +1050,26 @@
           output_schema: {"type": "object"},
           policy_tags: ["browser", "artifact"],
         },
+        {
+          name: "browser.select",
+          version: "1.0.0",
+          description: "Built-in browser select action for v1.0 Operations Center testing.",
+          skill_type: "browser_action",
+          entrypoint: "browser.select",
+          input_schema: {"type": "object", "required": ["target", "value"]},
+          output_schema: {"type": "object"},
+          policy_tags: ["browser", "interaction"],
+        },
+        {
+          name: "browser.wait_for",
+          version: "1.0.0",
+          description: "Built-in browser wait_for action for v1.0 Operations Center testing.",
+          skill_type: "browser_action",
+          entrypoint: "browser.wait_for",
+          input_schema: {"type": "object", "required": ["target"]},
+          output_schema: {"type": "object"},
+          policy_tags: ["browser", "synchronization"],
+        },
       ];
       const btn = $("register-skills");
       if (btn) {

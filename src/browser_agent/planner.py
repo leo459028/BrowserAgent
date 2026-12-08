@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
-SUPPORTED_ACTIONS = {"goto", "click", "fill", "press", "wait", "extract_text", "screenshot"}
+SUPPORTED_ACTIONS = {"goto", "click", "fill", "press", "wait", "extract_text", "screenshot", "select", "wait_for"}
 PLANNER_VERSION = "heuristic-v0.4"
 
 
@@ -115,13 +115,31 @@ def _validate_step_fields(step_no: int, action: str, step: dict[str, Any]) -> li
     errors: list[PlannerValidationError] = []
     if action == "goto" and not step.get("url"):
         errors.append(PlannerValidationError(step_no, action, "goto requires url"))
-    if action in {"click", "extract_text"} and not step.get("target"):
+    if action in {"click", "extract_text", "wait_for"} and not step.get("target"):
         errors.append(PlannerValidationError(step_no, action, f"{action} requires target"))
     if action == "fill":
         if not step.get("target"):
             errors.append(PlannerValidationError(step_no, action, "fill requires target"))
         if "value" not in step:
             errors.append(PlannerValidationError(step_no, action, "fill requires value"))
+    if action == "select":
+        if not step.get("target"):
+            errors.append(PlannerValidationError(step_no, action, "select requires target"))
+        if "value" not in step:
+            errors.append(PlannerValidationError(step_no, action, "select requires value"))
+    if "timeout_ms" in step:
+        timeout = step["timeout_ms"]
+        if action != "wait_for":
+            errors.append(PlannerValidationError(step_no, action, "timeout_ms is only allowed on wait_for"))
+        elif isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            errors.append(PlannerValidationError(step_no, action, "timeout_ms must be a positive integer"))
+    if "require_approval" in step and not isinstance(step["require_approval"], bool):
+        errors.append(PlannerValidationError(step_no, action, "require_approval must be a boolean"))
+    if "secret" in step:
+        if not isinstance(step["secret"], bool):
+            errors.append(PlannerValidationError(step_no, action, "secret must be a boolean"))
+        elif step["secret"] and action not in {"fill", "select"}:
+            errors.append(PlannerValidationError(step_no, action, "secret is only allowed on fill and select"))
     if action == "press":
         if not step.get("target"):
             errors.append(PlannerValidationError(step_no, action, "press requires target"))
