@@ -48,7 +48,7 @@ Driven in the desktop app's browser pane against `http://localhost:8000/operatio
 
 ### 4. Test catalog
 
-322 tests in 56 modules: 126 core tests (`tests/core/`, 14 modules, three engines), 93 platform-on-core tests (`tests/platform/`, 12 modules: allowlist 6, caller plans 8, control/live memory 7, control/live Redis 10, control routes 5, event sink 12, failure classes 12, KMS fail closed 11, operations live UI 1, plan steps 5, task runner 10, vault adapter 6), and the platform modules under `tests/`.
+325 tests in 57 modules after the fix pass (322 in 56 at `ba5fe73`): 126 core tests (`tests/core/`, 14 modules, three engines), 96 platform-on-core tests (`tests/platform/`, 13 modules: final review fixes 3, allowlist 6, caller plans 8, control/live memory 7, control/live Redis 10, control routes 5, event sink 12, failure classes 12, KMS fail closed 11, operations live UI 1, plan steps 5, task runner 10, vault adapter 6), and the platform modules under `tests/`.
 
 Deleted or rewritten tests, with the reason:
 
@@ -61,6 +61,16 @@ Deleted or rewritten tests, with the reason:
 | `test_v13_features.py::test_kms_providers_status_and_mock_capabilities` | rewritten | No mock fallback keys; AWS and Vault use an injected `client` / `post`. |
 | `test_v13_features.py::test_helm_chart_files_structure` | version set extended | Accepts `1.5.0`. |
 | `test_worker_runner.py`, `test_v06_reliability.py` fakes | signature | `run_task(..., attempt=1)`. |
+
+### 4a. Final whole-branch review and fix pass
+
+A fresh reviewer (separate context) read `0fb6564..5f6ea9d` against the plan and spec. No Critical findings. Three Important findings were reproduced by tests that failed first, then fixed (`tests/platform/test_final_review_fixes.py`):
+
+- A stale Pause/Abort left in the control channel reached a later DLQ replay → `POST /v1/dlq/tasks/{id}/replay` now clears the channel.
+- A live-stream viewer that disconnected while no frame flowed was never unsubscribed (a Redis pubsub connection and a thread per viewer) → the WebSocket now watches for the disconnect (test against a real uvicorn server).
+- A wrong-length local KMS key failed every task → the vault is built only for tasks with `use_session` / `save_session_as`.
+
+After the fixes: `TEST_REDIS_URL=redis://localhost:16379/0 pytest -q` → `325 passed, 5 warnings in 340.31s (0:05:40)`.
 
 ### 5. Known limits
 

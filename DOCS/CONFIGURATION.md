@@ -38,7 +38,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `AUTH_OIDC_REDIRECT_URI` | `http://localhost:8000/v1/auth/oidc/callback` | Callback redirect URI registered with the identity provider. |
 | `KMS_PROVIDER` | `local` | Key Management Service provider driver (`local`, `aws`, `vault`). Every provider fails closed: no fallback keys; any failure raises `KmsError`. Check with `GET /v1/ops/kms/status`. |
 | `KMS_KEY_ID` | `local-kek-v1` | Key identifier for the Key Encryption Key (KEK). |
-| `KMS_MASTER_KEY` | `01234567890123456789012345678901` | Local AES-256-GCM key-encryption key. Must be **exactly 32 bytes** (UTF-8): any other length raises `KmsError` (no padding or truncation), `/readyz` reports `checks.kms.ready: false` and status `degraded`. |
+| `KMS_MASTER_KEY` | `01234567890123456789012345678901` | Local AES-256-GCM key-encryption key. Must be **exactly 32 bytes** (UTF-8): any other length raises `KmsError` (no padding or truncation), `/readyz` reports `checks.kms.ready: false` and status `degraded`. The vault is built only for tasks with `use_session` or `save_session_as`, so a wrong key fails those tasks (retried, then DLQ) and leaves other tasks running. |
 | `KMS_REGION` | `us-east-1` | AWS region when using `KMS_PROVIDER=aws`. |
 | `VAULT_ADDR` | `http://localhost:8200` | HashiCorp Vault server address when using `KMS_PROVIDER=vault`. Since v1.5.0 it is used for real: `POST {VAULT_ADDR}/v1/transit/datakey/plaintext/{KMS_KEY_ID}` and `POST {VAULT_ADDR}/v1/transit/decrypt/{KMS_KEY_ID}` (5 s timeout). |
 | `VAULT_TOKEN` | (empty) | Vault token sent as `X-Vault-Token`. Empty means every Vault KMS call raises `KmsError`. |

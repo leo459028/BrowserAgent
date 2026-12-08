@@ -134,8 +134,10 @@ class TaskRunner:
             resolver=resolver,
             mask_selectors=mask,
             redactor=Redactor(enabled=dlp_enabled and bool(getattr(settings, "dlp_redact_tokens", True))),
+            # Built only when the task uses the vault, so a KMS problem fails session tasks, not every task.
             vault=build_session_vault(self.session_factory, self.artifact_store, settings,
-                                      tenant_id=task.tenant_id, task_id=task.id),
+                                      tenant_id=task.tenant_id, task_id=task.id)
+            if metadata.get("use_session") or metadata.get("save_session_as") else None,
             use_session=metadata.get("use_session") or None,
             pause_timeout_seconds=float(getattr(settings, "remote_takeover_timeout_seconds", 300)),
             control=self.control,

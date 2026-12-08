@@ -260,6 +260,7 @@ Requires authenticated actor. Streams the recorded full-motion browser execution
 - Takeover state events from the API: `{"type": "takeover_state", "paused": bool, "operator", "reason"?}`.
 - Abort event: `{"type": "aborted", "reason"}`; the server closes the socket after it.
 - If the live hub (Redis) is unreachable the socket is closed with code `1011`.
+- The server watches for the client's disconnect and unsubscribes at once, also when no frame is flowing (after the task ended).
 
 ### `GET /v1/tasks/{task_id}/live-frame`
 
@@ -456,7 +457,7 @@ Unencrypted (plaintext) session payloads are rejected; sessions created under `K
 
 - `GET /v1/reliability`: Retrieves reliability configuration and rate limits.
 - `GET /v1/dlq/tasks`: Lists tasks present in the Dead Letter Queue (infrastructure failures after the last attempt; tasks that failed deterministically are not listed).
-- `POST /v1/dlq/tasks/{task_id}/replay`: Replays an individual failed DLQ task.
+- `POST /v1/dlq/tasks/{task_id}/replay`: Replays an individual failed DLQ task. Any control command still queued for the task (`ba:control:{task_id}`) is cleared first, so a stale Pause or Abort does not reach the replay.
 - `POST /v1/dlq/tasks/bulk-replay`: Bulk replays a list of failed tasks.
 - `POST /v1/dlq/tasks/{task_id}/quarantine`: Isolates a poisoned task into quarantine.
 

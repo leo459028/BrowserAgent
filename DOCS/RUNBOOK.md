@@ -10,7 +10,7 @@ Since v1.5.0 the worker executes every task through the `browser_guard` governed
 
 - **Empty `ALLOWLIST_DOMAINS` now blocks everything.** Before the upgrade, set the domains your tasks need (subdomains of a listed domain pass), or `*` to allow all hosts explicitly. After the upgrade, `curl /readyz` must show `checks.allowlist.ready: true`.
 - **Re-create vault sessions** that were created under `KMS_PROVIDER=vault` (the old driver used a built-in mock key), under `aws` while AWS was unreachable (same fallback), under a local key that is not exactly 32 bytes (it was padded or truncated), or stored unencrypted. Procedure:
-  1. Set `KMS_MASTER_KEY` to exactly 32 bytes (local) or provide working AWS credentials / `VAULT_ADDR` + `VAULT_TOKEN` with a Transit key named `KMS_KEY_ID`.
+  1. Set `KMS_MASTER_KEY` to exactly 32 bytes (local; with a wrong length every task that uses `use_session` or `save_session_as` fails with `KmsError`, retried and then sent to the DLQ, while other tasks run) or provide working AWS credentials / `VAULT_ADDR` + `VAULT_TOKEN` with a Transit key named `KMS_KEY_ID`.
   2. Check `GET /v1/ops/kms/status` returns `status: "active"` and `/readyz` shows `checks.kms.ready: true`.
   3. In **Session Vault**, press **Refresh**: sessions that no longer decrypt show status `invalid` (`GET /v1/sessions` also returns `invalid_reason`).
   4. **Revoke** each invalid session (admin), then run the login task again with `metadata.save_session_as` (log in by human takeover, never with credentials in a plan).

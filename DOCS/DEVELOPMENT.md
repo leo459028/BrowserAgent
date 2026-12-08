@@ -21,9 +21,9 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (56 Modules, 322 Tests)
+## Test Suite Catalog (57 Modules, 325 Tests)
 
-The project includes 56 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`, 12 platform-on-core modules under `tests/platform/`). Without `TEST_REDIS_URL` the 10 Redis tests are skipped (312 run). covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
+The project includes 57 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`, 13 platform-on-core modules under `tests/platform/`). Without `TEST_REDIS_URL` the 10 Redis tests are skipped (315 run). covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
@@ -88,7 +88,7 @@ python examples/governed_session_demo.py
 | `tests/core/test_tracing.py` | One OpenTelemetry span per action without arguments; no-op without `opentelemetry`. |
 | `tests/core/test_demo.py` | `examples/governed_session_demo.py` runs with no infrastructure and writes the expected event log without the demo password. |
 
-## Platform-on-Core Tests (`tests/platform`, 93 Tests)
+## Platform-on-Core Tests (`tests/platform`, 96 Tests)
 
 These tests run the real `TaskRunner`, event sink and adapters against a SQLite database (`tests/platform/conftest.py`: `StaticPool`, UUID compiled as `CHAR(32)`, ARRAY as JSON) and the same local HTTP site as `tests/core` (real Chromium, Firefox for the engine test). No Docker is needed except for the Redis module.
 
@@ -116,6 +116,7 @@ docker compose exec -T api pytest tests/platform -q
 | `tests/platform/test_allowlist.py` | Subdomains allowed, `*` allows all, empty blocks all, `/readyz` `checks.allowlist`, a task with an empty allowlist fails at its first `goto`. |
 | `tests/platform/test_kms_fail_closed.py` | Exact 32-byte local key, AWS failures raise and round trip uses the client, Vault Transit calls and round trip, empty token / HTTP error raise, no mock key strings, status `unavailable` instead of raising, plaintext session rejected, `/readyz` `checks.kms`, sessions listed as `invalid`, trace download needs operator or admin. |
 | `tests/platform/test_operations_live_ui.py` | Real Chromium against the rendered `/operations` page with a stand-in WebSocket: a live frame with `paused: true` enables **Resume Automation** and shows `PAUSED (HITL)`; `paused: false` returns to `AUTO`. |
+| `tests/platform/test_final_review_fixes.py` | A DLQ replay clears a stale control command; the live stream unsubscribes when the viewer disconnects (real uvicorn server); a task without sessions runs with a wrong-length local key. |
 
 Helpers: `tests/platform/runner_helpers.py` (settings, run, plan injection, loaders), `tests/platform/control_live_cases.py` (cases shared by the memory and Redis modules).
 

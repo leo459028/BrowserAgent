@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -926,6 +927,10 @@ def apply_dlq_replay(session: Session, task, actor: ActorContext, note: str) -> 
     task.completed_at = None
     task.started_at = None
     set_task_status(session, task, "queued")
+    try:  # a command left from the failed run must not pause or abort the replay
+        get_control_channel(get_settings()).clear(str(task.id))
+    except ControlUnavailable as exc:
+        logger.warning("task %s: control channel not cleared before replay: %s", task.id, exc)
     write_audit(
         session,
         task.tenant_id,
@@ -1578,12 +1583,32 @@ async def task_live_stream(websocket: WebSocket, task_id: str):
     """WebSocket 雙向/低延遲畫面幀廣播端點"""
     await websocket.accept()
     stream = get_live_hub(get_settings()).subscribe(task_id)
-    try:
+
+    async def pump() -> None:
         async for payload in stream:
             await websocket.send_json(payload)
             if payload.get("type") == "aborted":
-                break
-        await websocket.close()
+                return
+
+    async def until_disconnect() -> None:
+        while (await websocket.receive()).get("type") != "websocket.disconnect":
+            pass
+
+    pump_task = asyncio.ensure_future(pump())
+    disconnect_task = asyncio.ensure_future(until_disconnect())
+    try:
+        # The viewer may leave while no frame flows (e.g. after the task ended): watch for it.
+        await asyncio.wait({pump_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        if pump_task.done():
+            disconnect_task.cancel()
+            pump_task.result()
+            await websocket.close()
+        else:
+            pump_task.cancel()
+            try:
+                await pump_task
+            except asyncio.CancelledError:
+                pass
     except ControlUnavailable as exc:
         logger.warning("Live stream for task %s unavailable: %s", task_id, exc)
         await websocket.close(code=1011)
