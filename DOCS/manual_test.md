@@ -97,7 +97,7 @@ Upon loading the page, the top navigation bar displays:
 These steps cover what v1.5.1 adds. Steps H4 and H5 drive the worker's browser against the API's own `/operations` page (it has a `<select>` and text inputs; example.com has neither), reached inside Compose as `http://api:8000`. Add `api` to the allowlist for them and restart:
 
 ```powershell
-# in .env: ALLOWLIST_DOMAINS=example.com,example.org,api
+# in .env (docker-compose.yml reads it): ALLOWLIST_DOMAINS=example.com,example.org,api
 docker compose up -d api worker
 $opsPage = "http://api:8000/operations"
 ```
@@ -115,6 +115,7 @@ $opsPage = "http://api:8000/operations"
    ```
 3. Select the task: it stays `executing` while its task lock is still valid. In **Reliability / DLQ** press **Recover Stuck Tasks**: the status line shows `Recovered: 0 requeued, 0 dead-lettered, 0 republished` (the lock has not expired yet, so the task is left alone).
 4. Wait. Within `TASK_LOCK_TTL_SECONDS` + `STUCK_TASK_SWEEP_INTERVAL_SECONDS` (300 + 30 s with the defaults) the restarted worker's sweep returns the task to `queued`, then runs it again from step 1. Pressing **Recover Stuck Tasks** after the lock expired does the same at once and shows `Recovered: 1 requeued, ...`.
+   To shorten the wait, put `TASK_LOCK_TTL_SECONDS=30` in `.env` (docker-compose.yml reads it) and run `docker compose up -d api worker` before step 1.
 5. Expected: the task ends `completed`; `metadata.reliability` shows `attempt` 2, `recovered_count` 1 and `last_recovered_at`, and no longer `recovery_pending`; the steps of the lost run are `failed` with `worker_lost` in the timeline; **Audit Timeline** shows `task.recovered` (`recovered_count` 1, `lost_run_id`, `steps_failed`).
 6. `Invoke-WebRequest "$base/metrics" -Headers (Get-RoleHeaders "operator") | Select-String browser_agent_tasks_recovered_total` shows the counter (in the API process only when the manual button did the recovery; the worker's own sweeps count in the worker process).
 
