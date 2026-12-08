@@ -49,7 +49,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `WORKER_POOL` | `default` | Worker pool identifier for topic subscription isolation. |
 | `LIVE_BROADCAST_ENABLED` | `true` | Enables real-time browser frame streaming via WebSockets. |
 | `SELF_HEALING_ENABLED` | `true` | Enables heuristic multi-attribute selector self-healing cascade. |
-| `SELF_HEALING_THRESHOLD` | `0.75` | Minimum similarity threshold required to adopt a self-healed selector. |
+| `SELF_HEALING_THRESHOLD` | `0.75` | Declared in settings but not read by the engine today; the effective self-healing threshold is `0.65` (the engine's default, also used by `browser_guard`). Phase 2 aligns the setting. |
 | `DATABASE_URL` | `postgresql+psycopg://agent:agent@postgres:5432/agent` | PostgreSQL database connection string. |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis instance connection string. |
 | `RELIABILITY_STORE` | `redis` | Reliability backend store (`redis` or `memory`). |
@@ -166,3 +166,40 @@ Baseline production hardening checks:
 | `redis` | 6379 | Reliability store, rate limiter, and distributed locks |
 | `kafka` | 9092 | Distributed task event bus (`high`, `queued`, `batch`, `dlq`) |
 | `minio` | 9000, 9001 | S3-compatible artifact storage backend |
+
+---
+
+## `browser_guard` SessionConfig
+
+The core library reads **no environment variables**; everything is passed to `browser_guard.session.SessionConfig`.
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `allow_domains` | required | Allowed navigation hosts (exact or subdomain). `[]` denies all, `["*"]` allows all. A plain string is rejected. |
+| `policy` | `RulePolicy()` (allow all actions) | Any object with `async evaluate(request, state) -> Decision`. |
+| `browser` | `LocalBrowserProvider("chromium")` | `LocalBrowserProvider(engine, headless)` or `RemoteBrowserProvider(ws_endpoint=...)` or `RemoteBrowserProvider(cdp_endpoint=...)`. |
+| `event_sink` | `InMemoryEventSink()` | `JsonlEventSink(path)` or any `async emit(event)`. |
+| `artifact_store` | `None` → `LocalArtifactStore` in a new temp directory | Where screenshots, HTML, video and traces go. |
+| `approval_gate` | `DenyApprovalGate()` | `CallbackApprovalGate(fn)` or any `async request(...) -> ApprovalOutcome`. |
+| `approval_timeout_seconds` | `300.0` | Timeout is a denial (`ApprovalTimeout`). |
+| `redactor` | `Redactor()` | Regex rules applied to every event payload, text and observation. |
+| `subresources` | `"any"` | `"allowlist"` also checks non-navigation requests. |
+| `mask_selectors` | the six selectors of the platform's DLP mask | CSS selectors blurred before first paint; their field values are treated as secrets. |
+| `record_video` / `record_trace` | `False` / `False` | Trace artifacts are always `unredacted: true`. |
+| `max_actions` / `max_duration_seconds` | `None` / `None` | Budgets; exceeding ends the session's ability to act. |
+| `action_timeout_seconds` | `30.0` | Playwright timeout per action and target wait. |
+| `audit_failure` | `"block"` | `"warn"` logs and continues when the sink fails. |
+| `storage_state` | `None` | Playwright storage state for the context. |
+| `viewport` | `(1440, 900)` | Context viewport (and video size). |
+| `labels` | `{}` | Copied onto every event. |
+| `session_id` | `None` → random hex | Session identifier. |
+| `control` / `frame_sink` | `None` / `None` | `InProcessControlChannel()` for pause / resume / abort / human actions; any `FrameSink` for JPEG live frames. |
+| `pause_timeout_seconds` | `300.0` | A pause that lasts longer aborts the session. |
+| `resolver` / `on_heal` | `None` / `"allow"` | `HeuristicLocatorResolver(0.65)`; `on_heal` `"require_approval"` or `"deny"` tightens healed actions. |
+| `vault` / `use_session` | `None` / `None` | `SessionVault(store, LocalKmsProvider(key32), scope)`; `use_session` loads a saved state at open (requires `vault`). |
+
+### Packaging extras
+
+- Base install (`pip install .`): `playwright>=1.49,<2` and `cryptography`, enough for `browser_guard`.
+- `pip install .[server]`: every other runtime dependency of the platform (FastAPI, SQLAlchemy, Redis, Kafka, boto3, ...). `requirements.txt` still installs everything, including test tools.
+- `pip install .[otel]`: `opentelemetry-api`, which turns on one span per core action.

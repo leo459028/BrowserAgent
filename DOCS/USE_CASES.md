@@ -150,7 +150,7 @@ This document details verified operational patterns and enterprise use cases for
 - **Workflow**:
   1. A step fails to locate `button#login-old`.
   2. The `HeuristicSelfHealingEngine` evaluates semantic attributes (`data-testid`, `aria-label`), visible text similarity, and DOM hierarchy.
-  3. If similarity exceeds `0.6`, the engine recovers the selector and completes the step.
+  3. If similarity reaches `0.65`, the engine recovers the selector and completes the step.
   4. The recovery event is logged as `task.self_healed` and highlighted with a green `Self-Healed ✓` badge in the Operations Center.
 
 ---

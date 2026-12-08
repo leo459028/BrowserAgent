@@ -1,6 +1,6 @@
 # Implementation Status Matrix
 
-*Last Updated: 2026-10-13 (Release v1.4.2)*
+*Last Updated: 2026-12-08 (Release v1.4.2 + `browser_guard` core, Phase 1)*
 
 ---
 
@@ -30,7 +30,7 @@ Building upon the robust foundation of v1.3 (OIDC SSO, Session KMS Vault, Select
 - [x] **Enterprise OIDC Authorization Code Flow SSO (`GET /v1/auth/oidc/login`, `GET /v1/auth/oidc/callback`)**: PKCE code verifier/challenge generation, CSRF state verification, JWT claim validation, and secure HttpOnly `ba_session` cookie governance.
 - [x] **KMS Cryptographic Session Vault (`src/browser_agent/crypto/kms.py`)**: AES-256-GCM envelope encryption supporting Local Keystore, AWS KMS, and HashiCorp Vault drivers with tenant AAD binding and key rotation.
 - [x] **KMS Cryptographic Verification Endpoints (`GET /v1/ops/kms/status`, `GET /v1/sessions/{name}/validate`)**: Real-time encryption/decryption round-trip diagnostics and session integrity validation.
-- [x] **Deterministic Selector Self-Healing (`src/browser_agent/services/self_healing.py`)**: 3-tier fallback cascade (semantic attributes, visible text similarity, DOM hierarchy) with similarity scoring (threshold 0.6) and `task.self_healed` audit logging.
+- [x] **Deterministic Selector Self-Healing (`src/browser_agent/services/self_healing.py`)**: 3-tier fallback cascade (semantic attributes, visible text similarity, DOM hierarchy) with similarity scoring (threshold 0.65) and `task.self_healed` audit logging.
 - [x] **Multi-Priority Kafka Queues (`high`, `queued`, `batch`)**: Priority-based topic routing, dedicated worker pool subscriptions, and queue depth telemetry (`GET /v1/ops/queues`).
 - [x] **WebSocket Live Frame Streaming (`WS /v1/tasks/{id}/live-stream`)**: Low-latency JPEG frame broadcasting at 2 FPS and online task cancellation (`POST /v1/tasks/{id}/abort`).
 - [x] **Scheduled Tasks Engine (`/v1/scheduled-tasks`)**: 5-field Cron parser, distributed Redis leasing locks (TTL 55s), anti-reentrancy concurrency policies (`skip`/`allow`), and manual trigger support.
@@ -40,11 +40,14 @@ Building upon the robust foundation of v1.3 (OIDC SSO, Session KMS Vault, Select
 - [x] **Distributed Tracing Inspector (`GET /v1/ops/traces/{trace_id}`)**: Hierarchical span tree visualization with W3C `traceparent` context propagation.
 - [x] **Visual Step Replay (`GET /v1/tasks/{id}/replay`)**: Step navigation tabs with DOM summaries, execution durations, thumbnail links, and backward-compatible timelines.
 - [x] **Dead Letter Queue (DLQ) Governance**: Single replay, bulk replay, and poisonous task quarantine isolation.
-- [x] **Automated Verification Suite**: **105 passed tests across 20 modules** covering unit tests, cryptographic round-trips, integration flows, and real Playwright browser E2E runs.
+- [x] **Governed Session Core Library (`src/browser_guard/`, Phase 1)**: Infrastructure-free `GovernedSession` with a single action gate (control, budget, policy, approval, execute, record), context-level navigation allowlist (redirect hops and popups included) and DLP init-script mask, live redacted event log (in-memory / JSON Lines), `RulePolicy`, approval gates, redacted untrusted observations, in-process control channel with human takeover and live frames, heuristic locator resolver with policy re-evaluation, AES-256-GCM session vault with exact 32-byte local key, optional OpenTelemetry spans, and `examples/governed_session_demo.py`. The platform does not run on it yet.
+- [x] **Automated Verification Suite**: **201 passed tests across 44 modules** (including 96 core tests on Chromium, Firefox and WebKit) covering unit tests, cryptographic round-trips, integration flows, and real Playwright browser E2E runs.
 
 ---
 
 ## Future Candidate Roadmap (v1.5+)
+
+- **Platform on `browser_guard` (Phase 2, next, v1.5.0)**: Worker runs each task through a `GovernedSession`, step rows written as events arrive with real durations, Redis control channel and frame sink across API and worker, KMS providers that fail closed. See the design spec, section 9.
 
 - **WebRTC Interactive Remote Desktop**: Transition from JPEG WebSocket frame streaming to ultra-low-latency WebRTC media streams with multi-cursor collaborative drag-and-drop.
 - **Adaptive Jittered Backoff & Circuit Breaker**: Dynamic traffic-aware retry policies with automatic circuit breaking for degraded downstream websites.

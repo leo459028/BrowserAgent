@@ -21,9 +21,9 @@ git diff --check
 
 ---
 
-## Test Suite Catalog (20 Modules, 105 Tests Passing)
+## Test Suite Catalog (44 Modules, 201 Tests Passing)
 
-The project includes 20 comprehensive test modules covering edge cases, failure injection, security boundaries, and real browser runs:
+The project includes 44 test modules (30 platform modules under `tests/`, 14 `browser_guard` core modules under `tests/core/`) covering edge cases, failure injection, security boundaries, and real browser runs. The table lists the documented platform modules; the core modules are catalogued in the next section.
 
 | Test Module | Coverage & Verification Scope |
 | :--- | :--- |
@@ -48,6 +48,59 @@ The project includes 20 comprehensive test modules covering edge cases, failure 
 | `tests/test_v13_features.py` | KMS envelope encryption (Local/AWS/Vault), AES-256-GCM tenant AAD isolation, master key rotation, heuristic selector self-healing cascade, multi-priority queue routing (`high`/`queued`/`batch`), WebSocket live streaming, online task abort, and OIDC PKCE Code Flow SSO. |
 | `tests/test_v14_features.py` | Cross-browser matrix dispatch (`chromium`, `firefox`, `webkit`), bidirectional remote takeover (HITL pause, click/type injection, resume, audit tracking), Zero-Trust Dynamic DLP blur masking and token redaction, multi-cluster scheduling federation heartbeats, leader election, failover, and v1.4 API RBAC gates. |
 | `tests/test_v14_playwright_e2e.py` | Real headless Chromium browser end-to-end verification of `/operations` page rendering, v1.4 badges, engine selection, HITL interaction controls, and screenshot artifact generation (`tests/artifacts/v14_operations_playwright_test.png`). |
+
+---
+
+## `browser_guard` Core Library Tests (`tests/core`, 96 Tests)
+
+The core tests drive real headless browsers against HTML fixtures (`tests/core/fixtures/`) served by a local dual-stack HTTP server started by the test session; they need no Docker and no external network. The site has two host names for one server, `localhost` (allowed) and `127.0.0.1` (blocked), and records every request so tests can prove that nothing reached the blocked host.
+
+```bash
+# Browsers for all three engines (missing binaries fail the tests; they are not skipped)
+playwright install --with-deps chromium firefox webkit
+
+# Core tests only
+pytest tests/core -q
+
+# The demo the tests run
+python examples/governed_session_demo.py
+```
+
+- Tests marked `@pytest.mark.all_engines` run on Chromium, Firefox and WebKit; the others run on Chromium. The `engine` fixture is parametrised in `tests/core/conftest.py`.
+- `pytest-asyncio` runs with `asyncio_mode = "auto"` (see `pyproject.toml`).
+- Core code runs on Python 3.11 (development host) and 3.12 (CI): no PEP 695 syntax.
+- `opentelemetry-sdk` is a test-only dependency for `test_tracing.py`.
+
+| Test Module | Coverage & Verification Scope |
+| :--- | :--- |
+| `tests/core/test_boundary.py` | Importing `browser_guard` loads none of `browser_agent`, `sqlalchemy`, `fastapi`, `redis`, `confluent_kafka`, `boto3`, `pydantic_settings`. |
+| `tests/core/test_types.py` | `ActionRequest.recorded()` hides secret arguments, observations are untrusted, events serialise to one JSON line. |
+| `tests/core/test_redaction.py` | Default redaction rules (bearer, API key, card, JWT), literal secret replacement, recursive data redaction. |
+| `tests/core/test_events.py` | Gapless `seq`, labels, redaction before the sink, `audit_failure` block / warn, JSON Lines sink. |
+| `tests/core/test_policy.py` | `host_allowed` (empty denies, `*` allows, subdomains, look-alikes), strictest rule wins, bad regex fails at construction, approval gates. |
+| `tests/core/test_guards.py` | Click-through, redirect and popup to a disallowed host blocked (server log proves no request reached it), allowed navigation passes, DLP mask at first paint in page and iframe, subresource allowlist mode, remote provider endpoint validation. |
+| `tests/core/test_session_gate.py` | Live events with real durations, secret fill absent from events and HTML, secret scrubbed from Playwright errors, blocked schemes and hosts, empty / `*` allowlist, policy deny and policy error, approval granted / denied / timeout, budgets, audit sink failure blocks, concurrent actions serialised, custom kinds, `goto` redirecting off the allowlist. |
+| `tests/core/test_session_lifecycle.py` | Body exception ends the session with `status="error"`, `raw_page()` flagged once with guards still applied, screenshot / video / trace artifacts (trace marked unredacted), recording off by default, artifact path containment. |
+| `tests/core/test_observe.py` | Redacted, untrusted observations; JPEG screenshot; a secret echoed by the page and masked-field values (page and iframe) never reach observations or HTML. |
+| `tests/core/test_control.py` | Abort, pause / human click and type / resume, human click cannot leave the allowlist, pause timeout aborts, human action outside a pause ignored, unsupported human action recorded, live frames and frame-sink errors. |
+| `tests/core/test_healing.py` | Missing target healed and recorded, healed target re-evaluated by policy, `on_heal` deny / require_approval, fallback selectors first, no resolver means failure. |
+| `tests/core/test_vault.py` | Round trip and revoke, other scope / other key cannot decrypt, exact 32-byte key and non-empty scope, plaintext entries rejected, no plaintext in storage, reads payloads written by the platform's `kms.py`, file store traversal and round trip, session save and reuse, `use_session` fails closed. |
+| `tests/core/test_tracing.py` | One OpenTelemetry span per action without arguments; no-op without `opentelemetry`. |
+| `tests/core/test_demo.py` | `examples/governed_session_demo.py` runs with no infrastructure and writes the expected event log without the demo password. |
+
+### Using the library
+
+```python
+from browser_guard.session import GovernedSession, SessionConfig
+
+async with GovernedSession.open(SessionConfig(allow_domains=["example.com"])) as gs:
+    await gs.goto("https://example.com/")
+    await gs.fill("#q", "query")
+    result = await gs.extract_text("h1")        # redacted text
+    obs = await gs.observe(screenshot=True)     # redacted, untrusted
+```
+
+Plug in your own adapters by implementing the protocols in `src/browser_guard/ports.py` (`EventSink`, `ArtifactStore`, `ApprovalGate`, `Policy`, `ControlChannel`, `FrameSink`, `BrowserProvider`, `KmsProvider`, `VaultStore`, `LocatorResolver`). Register extra action kinds with `gs.register_action(kind, executor)`; they go through the same gate.
 
 ---
 

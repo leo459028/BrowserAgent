@@ -52,9 +52,16 @@ The BrowserAgent roadmap evolves through verifiable, observable, and fully audit
 - Hardened `.env.example` with comprehensive documentation and secure defaults.
 - Complete English documentation suite aligned with OpenAI Codex for Open Source standards.
 
+### Governed Session Core Library (`browser_guard`, Phase 1, delivered on top of v1.4.2)
+- New import package `src/browser_guard/`: governance as a library with no infrastructure (no database, Redis, Kafka or Docker).
+- One action gate, context-level guards that also hold for raw page use, live redacted event log, human control, session vault.
+- Verified by `tests/core` on Chromium, Firefox and WebKit and by `examples/governed_session_demo.py`. The platform is unchanged in this phase.
+
 ---
 
 ## Future Candidate Roadmap (v1.5+)
+
+- **Platform on the core (Phase 2, next, v1.5.0)**: The worker executes tasks through `GovernedSession`; Redis control channel and frame sink so pause / takeover / abort / live view cross the API and worker processes; deterministic step failures stop the task; KMS providers fail closed.
 
 - **Interactive Remote Desktop WebRTC Console**: Transition from JPEG WebSocket frame streaming to ultra-low-latency bidirectional WebRTC media streams with multi-cursor collaborative drag-and-drop.
 - **Adaptive Jittered Backoff & Circuit Breaker**: Dynamic traffic-aware retry policies with automatic circuit breaking for degraded downstream websites.
