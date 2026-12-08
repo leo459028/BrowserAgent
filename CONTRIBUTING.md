@@ -54,7 +54,9 @@ All contributors and participants must adhere to our [Code of Conduct](CODE_OF_C
 
 5. **Start Infrastructure Services (Optional but recommended)**:
    ```bash
-   docker compose up -d postgres redis minio kafka
+   docker compose up -d postgres redis kafka
+   # Optional S3 artifact backend (MinIO):
+   # docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d minio
    ```
 
 ---

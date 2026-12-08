@@ -9,7 +9,7 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | Variable | Default / Example | Description |
 | :--- | :--- | :--- |
 | `APP_NAME` | `browser-agent` | Application name displayed in OpenAPI documentation and headers. |
-| `APP_VERSION` | `1.4.2` | Semantic release version. |
+| `APP_VERSION` | `1.5.0-alpha.1` | Semantic release version. |
 | `APP_ENV` | `local` | Deployment environment identifier (`local`, `staging`, `production`). |
 | `APP_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `APP_SECRET_KEY` | `change-me` | Secret key used to sign local development HS256 tokens. Must be modified in production. |
@@ -49,13 +49,13 @@ Configuration settings in BrowserAgent are managed through Pydantic BaseSettings
 | `WORKER_POOL` | `default` | Worker pool identifier for topic subscription isolation. |
 | `LIVE_BROADCAST_ENABLED` | `true` | Enables real-time browser frame streaming via WebSockets. |
 | `SELF_HEALING_ENABLED` | `true` | Enables heuristic multi-attribute selector self-healing cascade. |
-| `SELF_HEALING_THRESHOLD` | `0.75` | Minimum similarity threshold required to adopt a self-healed selector. |
+| `SELF_HEALING_THRESHOLD` | `0.75` | Declared in settings but not read by the engine today; the effective self-healing threshold is `0.65` (the engine's default, also used by `browser_guard`). Phase 2 aligns the setting. |
 | `DATABASE_URL` | `postgresql+psycopg://agent:agent@postgres:5432/agent` | PostgreSQL database connection string. |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis instance connection string. |
 | `RELIABILITY_STORE` | `redis` | Reliability backend store (`redis` or `memory`). |
 | `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | Kafka broker bootstrap list. |
 | `DLQ_TOPIC` | `agent.tasks.dlq` | Dead Letter Queue topic for permanently failed tasks. |
-| `ARTIFACT_BACKEND` | `s3` | Artifact storage driver (`local` or `s3`). |
+| `ARTIFACT_BACKEND` | `local` | Artifact storage driver (`local` or `s3`). The local Compose stack uses `local` (shared `artifacts` volume); `docker-compose.s3.yml` and the production Compose file use `s3`. |
 | `ARTIFACT_BASE_PATH` | `/data/artifacts` | Filesystem root path when using local artifact storage. |
 | `MINIO_ENDPOINT` | `minio:9000` | S3-compatible object storage endpoint. |
 | `MINIO_ACCESS_KEY` | `minio` | S3 storage access key ID. |
@@ -89,7 +89,7 @@ BrowserAgent provides production-ready Helm 3 chart templates under `deploy/helm
 
 ```text
 deploy/helm/browser-agent/
-├── Chart.yaml                  # Chart definition (version 1.4.2)
+├── Chart.yaml                  # Chart definition (version 1.5.0-alpha.1)
 ├── values.yaml                 # Production default configurations
 └── templates/
     ├── NOTES.txt               # Post-installation instructions
@@ -145,6 +145,12 @@ To inspect hardened production Compose configurations:
 docker compose --env-file .env.production.example -f docker-compose.prod.yml config
 ```
 
+To run the local stack with the S3 artifact backend (MinIO) instead of local volume storage:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
+```
+
 Baseline production hardening checks:
 - `APP_ENV=production`
 - `AUTH_MODE=jwks` with `AUTH_LOCAL_TOKENS_ENABLED=false`
@@ -165,4 +171,41 @@ Baseline production hardening checks:
 | `postgres` | 5432 | Relational database (Tasks, Schedules, Audit Logs) |
 | `redis` | 6379 | Reliability store, rate limiter, and distributed locks |
 | `kafka` | 9092 | Distributed task event bus (`high`, `queued`, `batch`, `dlq`) |
-| `minio` | 9000, 9001 | S3-compatible artifact storage backend |
+| `minio` | 9000, 9001 | S3-compatible artifact storage backend. Not in the default stack: added by `docker-compose.s3.yml` (local) and present in `docker-compose.prod.yml`. Image: Chainguard's MinIO build pinned by digest, because `minio/minio` and `quay.io/minio/minio` no longer allow anonymous pulls. |
+
+---
+
+## `browser_guard` SessionConfig
+
+The core library reads **no environment variables**; everything is passed to `browser_guard.session.SessionConfig`.
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `allow_domains` | required | Allowed navigation hosts (exact or subdomain). `[]` denies all, `["*"]` allows all. A plain string is rejected. |
+| `policy` | `RulePolicy()` (allow all actions) | Any object with `async evaluate(request, state) -> Decision`. |
+| `browser` | `LocalBrowserProvider("chromium")` | `LocalBrowserProvider(engine, headless)` or `RemoteBrowserProvider(ws_endpoint=...)` or `RemoteBrowserProvider(cdp_endpoint=...)`. |
+| `event_sink` | `InMemoryEventSink()` | `JsonlEventSink(path)` or any `async emit(event)`. |
+| `artifact_store` | `None` → `LocalArtifactStore` in a new temp directory | Where screenshots, HTML, video and traces go. |
+| `approval_gate` | `DenyApprovalGate()` | `CallbackApprovalGate(fn)` or any `async request(...) -> ApprovalOutcome`. |
+| `approval_timeout_seconds` | `300.0` | Timeout is a denial (`ApprovalTimeout`). |
+| `redactor` | `Redactor()` | Regex rules applied to every event payload, text and observation. |
+| `subresources` | `"any"` | `"allowlist"` also checks non-navigation requests. |
+| `mask_selectors` | the six selectors of the platform's DLP mask | CSS selectors blurred before first paint; their field values are treated as secrets. |
+| `record_video` / `record_trace` | `False` / `False` | Trace artifacts are always `unredacted: true`. |
+| `max_actions` / `max_duration_seconds` | `None` / `None` | Budgets; exceeding ends the session's ability to act. |
+| `action_timeout_seconds` | `30.0` | Playwright timeout per action and target wait. |
+| `audit_failure` | `"block"` | `"warn"` logs and continues when the sink fails. |
+| `storage_state` | `None` | Playwright storage state for the context. |
+| `viewport` | `(1440, 900)` | Context viewport (and video size). |
+| `labels` | `{}` | Copied onto every event. |
+| `session_id` | `None` → random hex | Session identifier. |
+| `control` / `frame_sink` | `None` / `None` | `InProcessControlChannel()` for pause / resume / abort / human actions; any `FrameSink` for JPEG live frames. |
+| `pause_timeout_seconds` | `300.0` | A pause that lasts longer aborts the session. |
+| `resolver` / `on_heal` | `None` / `"allow"` | `HeuristicLocatorResolver(0.65)`; `on_heal` `"require_approval"` or `"deny"` tightens healed actions. |
+| `vault` / `use_session` | `None` / `None` | `SessionVault(store, LocalKmsProvider(key32), scope)`; `use_session` loads a saved state at open (requires `vault`). |
+
+### Packaging extras
+
+- Base install (`pip install .`): `playwright>=1.49,<2` and `cryptography`, enough for `browser_guard`.
+- `pip install .[server]`: every other runtime dependency of the platform (FastAPI, SQLAlchemy, Redis, Kafka, boto3, ...). `requirements.txt` still installs everything, including test tools.
+- `pip install .[otel]`: `opentelemetry-api`, which turns on one span per core action.

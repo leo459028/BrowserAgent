@@ -1,4 +1,4 @@
-# Operations Center Manual Testing Guide (v1.4.2)
+# Operations Center Manual Testing Guide (v1.5.0-alpha.1)
 
 This manual testing guide provides end-to-end operational instructions for verifying the **BrowserAgent Operations Center**.
 
@@ -10,6 +10,8 @@ Ensure Docker containers are spun up:
 
 ```bash
 docker compose up -d --build
+# Optional, to verify the S3 artifact backend (MinIO):
+# docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
 ```
 
 Execute database schema migrations:
@@ -22,6 +24,32 @@ Open your browser and navigate to the Operations Center:
 http://127.0.0.1:8000/operations
 ```
 > **Note**: The application provides automatic path redirection: navigating to `http://localhost:8000/operations`, `http://localhost:8000/operation`, or the root path `http://localhost:8000/` will seamlessly route to `/operations`.
+
+---
+
+## Core Library Verification (no Docker)
+
+The `browser_guard` core library needs no containers. From the repository root:
+
+```powershell
+pip install -r requirements.txt
+playwright install chromium firefox webkit
+python examples/governed_session_demo.py
+```
+
+The command must exit with code `0` and print:
+- an approval line for `click #submit` ending in `-> approved`;
+- the observation snapshot, in which the support token appears as `Bearer [REDACTED_TOKEN]` and the button reads `Order placed`;
+- `screenshot:` followed by a PNG path under `scratch/browser_guard_demo/artifacts/`;
+- the numbered event list, starting with `session.started`, ending with `session.ended`, and containing `navigation.blocked` (the outbound link to `127.0.0.1`) and `approval.requested` / `approval.resolved`.
+
+Then confirm the secret never reached the log (expected output: `False`):
+
+```powershell
+Select-String -Path scratch/browser_guard_demo/events.jsonl -Pattern "demo-password" -Quiet
+```
+
+Optionally run the demo on another engine (`--engine firefox`, `--engine webkit`) and the core tests (`pytest tests/core -q`).
 
 ---
 
@@ -166,12 +194,13 @@ Upon loading the page, the top navigation bar displays essential platform badges
 - [ ] Trace inspector renders hierarchical span trees from Trace IDs.
 - [ ] RBAC enforcement restricts unauthorized actions across roles (`creator`, `approver`, `operator`, `admin`).
 - [ ] Dead Letter Queue supports individual replay, bulk replay, and quarantine.
+- [ ] `python examples/governed_session_demo.py` exits `0`, shows `navigation.blocked` and `approval.resolved`, and `events.jsonl` does not contain `demo-password`.
 
 ---
 
 ## PowerShell Automated Smoke Verification Script
 
-Execute the following PowerShell script to verify all core v1.4.2 endpoints:
+Execute the following PowerShell script to verify all core v1.5.0-alpha.1 endpoints:
 
 ```powershell
 # 1. Acquire tokens across all roles
@@ -235,5 +264,5 @@ Write-Host "Matrix Dispatched! Matrix ID: $($matrixRes.matrix_id), Total Tasks: 
 # 6. Retrieve matrix summary
 $matrixSummary = Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8000/v1/tasks/matrix/$($matrixRes.matrix_id)" -Headers $opHeaders
 Write-Host "Matrix Tasks Count: $($matrixSummary.tasks.Count)" -ForegroundColor Green
-Write-Host "v1.4.2 Verification Completed Successfully!" -ForegroundColor Green
+Write-Host "v1.5.0-alpha.1 Verification Completed Successfully!" -ForegroundColor Green
 ```

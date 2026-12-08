@@ -2,7 +2,7 @@
 
 BrowserAgent is engineered around a decoupled tripartite architecture: the **Control Plane**, the **Data Plane**, and the **Governance & Safety Layer**.
 
-Version **1.4.2** builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
+Version **1.5.0-alpha.1** (the v1.4.2 platform plus the `browser_guard` core preview) builds upon the foundational capabilities of the Operations Center, multi-tier JWKS/OIDC authentication, S3-compatible artifact storage, Dead Letter Queue (DLQ) quarantine, end-to-end distributed tracing, and Cron task scheduling, while introducing:
 - **Bidirectional Remote Takeover (Human-in-the-Loop)**
 - **Cross-Browser Matrix Execution Engine (Chromium, Firefox, WebKit)**
 - **Zero-Trust Dynamic DLP (Data Loss Prevention) Pipeline**
@@ -112,6 +112,11 @@ Available Diagram Assets:
 
 | Component | Primary Files | Architectural Responsibilities |
 | :--- | :--- | :--- |
+| **Governed Session Core** | `src/browser_guard/session.py` | Library entry point: `GovernedSession` owns one browser context and runs every action through the gate (control, budget, policy, approval, execute, record). No infrastructure imports. |
+| **Core Context Guards** | `src/browser_guard/guards.py` | Context-wide navigation allowlist (redirect hops checked against a canonical URL, blocked navigations cancelled with `204`), optional subresource allowlist, DLP mask installed by init script before first paint, service workers blocked. |
+| **Core Policy & Approval** | `src/browser_guard/policy.py`, `src/browser_guard/approval.py` | `RulePolicy` (allow / deny / require_approval on kind, selector, element text, URL; strictest wins), `host_allowed`, fail-closed `DenyApprovalGate`, `CallbackApprovalGate`. |
+| **Core Events & Redaction** | `src/browser_guard/events.py`, `src/browser_guard/redaction.py` | Gapless per-session `seq`, redaction before the sink, in-memory and JSON Lines sinks, `audit_failure` block / warn. |
+| **Core Control, Vault & Healing** | `src/browser_guard/control.py`, `vault.py`, `healing.py`, `tracing.py` | In-process control channel (pause / resume / abort / human actions), AES-256-GCM session vault with exact 32-byte local key, heuristic locator resolver (threshold 0.65), optional OpenTelemetry spans. |
 | **Auth & RBAC** | `src/browser_agent/auth.py` | Issues local dev tokens, validates RS256 JWKS tokens, manages OIDC PKCE Code Flow and HttpOnly session cookies. |
 | **Request Context** | `src/browser_agent/request_context.py` | Binds `X-Correlation-ID`, parses W3C `traceparent`, and manages contextual telemetry attributes. |
 | **Distributed Tracing** | `src/browser_agent/tracing/` | Creates and propagates spans across processes, maintaining an in-memory ring TraceBuffer for instant inspection. |
@@ -185,5 +190,60 @@ Available Diagram Assets:
    - **Tier 1 (Semantic Attributes)**: Analyzes resilient identifiers (`data-testid`, `aria-label`, `name`, `id`).
    - **Tier 2 (Visible Text Similarity)**: Computes string similarity against button and link text.
    - **Tier 3 (DOM Structural Heuristics)**: Infers target elements based on parent container hierarchies and sibling structures.
-3. If the computed similarity exceeds the safety threshold (`0.6`), the engine adopts the recovered selector and re-executes the step.
+3. If the computed similarity reaches the safety threshold (`0.65`), the engine adopts the recovered selector and re-executes the step.
 4. Emits a `task.self_healed` audit event, records the recovery details in step metadata, and highlights the step with a green badge in the Operations Center.
+
+---
+
+## Governed Session Core (`browser_guard`)
+
+`browser_guard` is the governance layer extracted as a library (Phase 1 of the design in [superpowers/specs/2026-12-08-governed-session-core-design.md](./superpowers/specs/2026-12-08-governed-session-core-design.md)). It imports nothing from `browser_agent`, SQLAlchemy, FastAPI, Redis, Kafka or boto3 (enforced by `tests/core/test_boundary.py`), reads no environment variables and is async only. **The platform below does not run on it yet**; that is Phase 2.
+
+```
++--------------------------------------------------------------+
+|  Entry points (who produces ActionRequests)                   |
+|  [now] GovernedSession action API  [later] agent loop         |
+|  [later] framework adapters        [later] CDP proxy          |
++-------------------------------+------------------------------+
+                                |
++-------------------------------v------------------------------+
+|  browser_guard (core, no infrastructure)                      |
+|  Action gate: control -> budget -> policy -> approval ->      |
+|               execute -> record                               |
+|  Context guards: navigation allowlist, DLP init script        |
+|  Observation, session vault, control channel, budgets         |
+|  Ports: EventSink, ArtifactStore, ApprovalGate, KmsProvider,  |
+|         ControlChannel, FrameSink, BrowserProvider, Policy,   |
+|         VaultStore, LocatorResolver                           |
++-------------------------------+------------------------------+
+                                |
++-------------------------------v------------------------------+
+|  browser_agent (platform host, existing, unchanged so far)    |
++--------------------------------------------------------------+
+```
+
+### Gate order
+
+Every `gs.act(request)` (and `goto`, `click`, `fill`, `press`, `select`, `wait_for`, `extract_text`, `screenshot`, plus kinds added with `register_action`) runs under one per-session lock:
+
+1. **Control check**: pending `abort` raises `SessionAborted`; `pause` blocks until `resume`, `abort` or `pause_timeout_seconds` (timeout aborts).
+2. **Request**: `action.requested` is recorded with secret arguments replaced by `[SECRET]`. If it cannot be recorded (`audit_failure="block"`), `AuditUnavailable` is raised and nothing else runs.
+3. **Budget**: `max_actions` / `max_duration_seconds`; exceeding emits `budget.exceeded`, raises `BudgetExceeded` and the session refuses further actions.
+4. **Navigation pre-check** (`goto`): only `http`/`https` on an allowed host, or `about:blank`; otherwise `NavigationBlocked`.
+5. **Policy pre-check**: a raising policy counts as deny (`PolicyDenied`).
+6. **Target resolution**: wait for the element; with a resolver, a missing target may be healed (`action.healed`). When the policy needs element text, or the target was healed, the policy is evaluated again; that final decision is `action.decided`.
+7. **Approval** on `require_approval`: `approval.requested` / `approval.resolved`; denied or timed out raises `ApprovalDenied` / `ApprovalTimeout`.
+8. **Execute and record**: `action.completed` with a real per-action `duration_ms`, or `action.failed` and `ActionFailed` with the error text redacted.
+
+`session.started` is the first event and `session.ended` (`status` `ok`, `error`, `aborted` or `budget_exceeded`) the last; trace and video artifacts are written just before it.
+
+### Two levels of governance
+
+- **Context level** (always on, including `raw_page()` use, popups and human actions): navigation allowlist on main frame, sub-frames and popups. Playwright does not route redirect hops again, so the guard fetches each checked navigation itself with redirects off, resolves every `Location` to a canonical absolute URL (ambiguous values are blocked) and hands the browser only that URL; on WebKit, which cannot fulfil a redirect, the guard follows the chain itself. A blocked navigation is answered with `204 No Content` so the browser cancels it and keeps the current page. DLP mask stylesheet via `add_init_script` in every document and frame. Service workers blocked.
+- **Action level** (only for actions sent through the gate): policy, approval, budgets, per-action events.
+
+`gs.raw_page()` hands out the real Playwright page; from then on the session records `raw.accessed` once and every later event, including `session.ended`, carries `action_level_governed: false`. Actions taken on the raw page are not policy-checked or recorded as actions; only the context-level guards apply to them.
+
+Human takeover actions (`human_action` while paused) are recorded as `human.action` and bound by the context guards, but `RulePolicy` rules are not evaluated for them. Typed text is recorded as `[SECRET]` plus its length and added to the session's secret set.
+
+Known limits: the route guard does not see Playwright API requests (`page.request`, `context.request`) or WebSockets; on WebKit a redirected document keeps its original URL; guard-fulfilled navigations are fully buffered by Playwright, and Chromium treats a fulfilled document as a public address space, so such pages cannot then reach loopback or private-network addresses (Private Network Access). Playwright traces are never redacted and are always marked `unredacted: true`.

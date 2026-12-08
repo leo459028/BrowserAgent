@@ -1,6 +1,94 @@
-# Automated & End-to-End Test Report (v1.4.2)
+# Automated & End-to-End Test Report (v1.5.0-alpha.1)
 
-*Last Updated: 2026-10-13 (v1.4.2 Open Source Release)*
+*Last Updated: 2026-12-08 (pre-release v1.5.0-alpha.1: v1.4.2 platform + `browser_guard` core library, Phase 1)*
+
+---
+
+## Pre-release v1.5.0-alpha.1 — 2026-12-08
+
+Branch `release/v1.5.0-alpha.1` = `main` + `fix/minio-image` (Compose without the removed MinIO image) + `feat/browser-guard-core` (core library, Phase 1). Version strings: `pyproject.toml` `1.5.0a1` (PEP 440), `APP_VERSION` / Helm `version` / `appVersion` / image tag `1.5.0-alpha.1`. The Helm version check in `tests/test_v13_features.py` and the two E2E scripts now also accept `1.5.0-alpha.1`. The core API stays unstable until v1.5.0.
+
+| Command | Result |
+| :--- | :--- |
+| `pytest -q` (host, Windows, Python 3.11.9) | `226 passed, 4 warnings in 289.45s (0:04:49)` |
+| `python -m compileall src tests worker alembic` | exit 0 |
+| `git diff --check` | no output |
+| `python examples/governed_session_demo.py` | exit 0, last event `25 session.ended`; `demo-password` not in `events.jsonl` (`False`) |
+| `docker compose up -d --build` | exit 0; `api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper` up; `/healthz` 200; `/readyz` `{"status":"ready"}`; `/operations` 200; OpenAPI `info.version` `1.5.0-alpha.1` |
+| `docker compose exec -T api pytest -q` (Linux container, Python 3.12.16, Chromium/Firefox/WebKit installed in the image) | `226 passed, 2 warnings in 212.09s (0:03:32)` |
+
+The container run is the first time the `browser_guard` core tests ran on Linux; all 121 passed there on the three engines. The UI walkthrough in `DOCS/manual_test.md` was not repeated for this pre-release (the platform code and `/operations` are unchanged apart from the version string).
+
+---
+
+## 0. `browser_guard` Core Library (Phase 1) — 2026-12-08
+
+Host: Windows 10 Pro, Python 3.11.9, Playwright 1.62.0 (Chromium, Firefox 153.0 build `firefox-1538`, WebKit 26.5 build `webkit-2336`), pytest 9.0.3, pytest-asyncio 1.3.0. Branch `feat/browser-guard-core`. No Docker, database, Redis or Kafka running for these runs.
+
+### Core tests on three engines
+```powershell
+pytest tests/core -q
+```
+**Output** (final run, after the review fix pass):
+```text
+........................................................................ [ 59%]
+.................................................                        [100%]
+121 passed in 254.05s (0:04:14)
+```
+Per engine (same code, filtered runs):
+
+| Selection | Command | Result |
+| :--- | :--- | :--- |
+| Chromium-parametrised tests | `pytest tests/core -q -k chromium` | `54 passed, 67 deselected` |
+| Firefox (`all_engines` tests) | `pytest tests/core -q -m all_engines -k firefox` | `14 passed, 107 deselected` |
+| WebKit (`all_engines` tests) | `pytest tests/core -q -m all_engines -k webkit` | `14 passed, 107 deselected` |
+| Browser-free unit tests | (remainder) | 39 |
+
+The `all_engines` tests cover click-through, redirect and allowed navigation, redirect `Location` parser tricks, allowed redirects, DLP mask at first paint in page and iframe, live action events with real durations, redacted observations, masked field values, and pause / human action / resume.
+
+### Whole suite (platform + core)
+```powershell
+pytest -q
+```
+**Output**:
+```text
+226 passed, 4 warnings in 254.27s (0:04:14)
+```
+**Verdict: 226 passed across 44 modules (30 platform, 14 core), 0 failed.** The 105 platform tests are unchanged and still pass; no existing test file was modified.
+
+### Compilation, whitespace, demo
+```powershell
+python -m compileall src tests worker alembic   # exit code 0
+git diff --check                                # exit code 0, no output
+python examples/governed_session_demo.py        # exit code 0
+```
+Demo output (abridged): `approval requested for click #submit (rule submit-needs-approval matched) -> approved`, an observation showing `Bearer [REDACTED_TOKEN]` and `button "Order placed"`, the screenshot path, and 25 events from `1 session.started` to `25 session.ended`, including `13 navigation.blocked`, `17 approval.requested` and `18 approval.resolved`. `demo-password` does not occur in `scratch/browser_guard_demo/events.jsonl` (checked: `False`).
+
+### Docker Compose
+Docker Desktop was running (server 29.9.2), but `docker compose up -d --build` failed before any container started: `pull access denied for minio/minio, repository does not exist or may require 'docker login'`, and the Kafka/ZooKeeper image pulls were interrupted with it. **No container test result was recorded on the branch itself.** The MinIO image was replaced afterwards (section 2.1), and the merged pre-release passed in containers (section "Pre-release v1.5.0-alpha.1" above).
+
+### Behaviour found and fixed while testing (real engine behaviour)
+- Playwright does not route redirect hops again: Chromium followed a `302` from an allowed host to the disallowed host. The guard now fetches each checked navigation with redirects off and checks every `Location`.
+- An aborted navigation made Chromium replace the page with `chrome-error://chromewebdata/`. Blocked navigations are now answered with `204 No Content`, which browsers cancel while keeping the current page; a popup whose first navigation is blocked does not open in Chromium.
+- `Locator.aria_snapshot` prints input values in plain text, including password fields. Values of masked fields are now treated as secrets for observations and HTML artifacts.
+- Firefox does not re-run init scripts when a same-origin iframe document reuses the window of its initial `about:blank` document; the DLP mask is now also installed from a window-level `DOMContentLoaded` listener.
+
+### Final whole-branch review and fix pass
+A fresh reviewer read the whole branch. Fixed, each with a test that failed first:
+- **Critical:** a redirect `Location` that Python's parser and the browser read differently (`/\host`, `http://blocked\@allowed/`) let a navigation leave the allowlist on Chromium and Firefox. Locations are now resolved to a canonical absolute URL, ambiguous or malformed values are blocked, and the browser only receives the canonical URL.
+- WebKit could not follow any redirect (`Cannot fulfill with redirect status`); the guard now follows the chain itself there.
+- A blocked third-party iframe made `goto` raise `NavigationBlocked`; only blocked main-frame navigations of the session page do now.
+- A short value (a one-letter human input, a checkbox's `on`) was replaced inside structural event fields (`verdict`, `source`); structural fields are now never rewritten, session-wide secrets need 4+ characters, and checkbox-like inputs are skipped.
+- `from browser_guard import GovernedSession, SessionConfig, RulePolicy` now works; every event after `raw_page()` carries `action_level_governed: false`; malformed URLs raise `NavigationBlocked`.
+Smaller review notes (human `press` keys recorded verbatim, non-string action results not redacted, healing `candidate_text`, exception `__context__`, non-atomic file vault writes and others) are left for a later change.
+
+### Known limits
+- The platform (`browser_agent`, worker, `/operations`) does not run on `browser_guard` yet (Phase 2).
+- The route guard does not see Playwright API requests made through `raw_page()` (`page.request`) or WebSockets.
+- On WebKit a redirected document keeps its original URL (the guard follows the redirect chain itself).
+- Guard-fulfilled navigations are buffered in full, and Chromium treats a fulfilled document as a public address space, so such pages cannot reach loopback or private-network addresses (Private Network Access).
+- In a Firefox same-origin iframe the mask is applied at `DOMContentLoaded` of that frame rather than before parsing.
+- Playwright traces are unredacted by design and marked `unredacted: true`.
 
 ---
 
@@ -76,6 +164,26 @@ docker compose exec -T api pytest -q
 105 passed, 3 warnings in 6.76s
 ```
 **Verdict: 105 passed in containerized Linux environment.** All 7 microservices (`api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper`, `minio`) reported healthy.
+
+### 2.1 Compose without the removed MinIO image — 2026-12-08
+
+`minio/minio:latest` and `quay.io/minio/minio:latest` no longer allow anonymous pulls (`docker manifest inspect` → `denied: requested access to the resource is denied`), so `docker compose up` failed before any container started. The default stack now runs without MinIO (`ARTIFACT_BACKEND=local`, shared `artifacts` volume); `docker-compose.s3.yml` adds MinIO from `cgr.dev/chainguard/minio` pinned by digest, and `docker-compose.prod.yml` uses the same image.
+
+Host: Windows 10 Pro, Docker 29.9.2, Docker Compose v5.6.1. No MinIO image was cached before the runs.
+
+| Command | Result |
+| :--- | :--- |
+| `docker compose up -d --build` | exit 0; `api`, `worker`, `postgres`, `redis`, `kafka`, `zookeeper` up; `/healthz` 200, `/readyz` `{"status": "ready"}`; both `api` and `worker` logged `operations bootstrap complete` |
+| `docker compose exec -T api pytest -q` (local backend) | `105 passed, 2 warnings in 12.76s` |
+| Local artifact round trip (write in `worker`, read in `api`) | `LocalArtifactStore b'hello-local'` |
+| `docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build` | exit 0; MinIO `RELEASE.2026-12-07T00-10-36Z` started; `api` and `worker` logged `s3 bucket ready: browser-agent` |
+| `docker compose -f docker-compose.yml -f docker-compose.s3.yml exec -T api pytest -q` (s3 backend) | `105 passed, 2 warnings in 12.17s` |
+| S3 artifact round trip in `api` | `S3ArtifactStore s3://browser-agent/2026/12/08/compose-check/text-abc11a5c75b0.txt 11 b'hello-minio'` |
+| `docker compose --env-file .env.production.example -f docker-compose.prod.yml config -q` | exit 0 |
+| `pytest -q` (host, Python 3.11.9) | `105 passed, 4 warnings in 11.79s` |
+| `python -m compileall src tests worker alembic` / `git diff --check` | exit 0 / no output |
+
+Known limits: the start-up logs still show the existing retry messages while PostgreSQL and Kafka come up (`database not ready (1/30)`, librdkafka `Connection refused`), which clear on their own. The production stack itself was not started. The pinned Chainguard digest must be refreshed by hand to get MinIO updates.
 
 ---
 

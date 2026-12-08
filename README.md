@@ -23,7 +23,7 @@
 
 Autonomous browser agents possess immense potential for automating repetitive web workflows—such as inspecting partner portals, auditing SaaS dashboards, extracting regulated reports, and performing production smoke tests. However, deploying unconstrained AI agents in enterprise environments introduces critical risks: **prompt injection vulnerabilities, unauthorized high-risk actions, unmasked credential leakage, and silent execution failures**.
 
-**BrowserAgent (v1.4.2)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
+**BrowserAgent (v1.5.0-alpha.1, pre-release)** solves this fundamental safety dilemma. Rather than treating browser automation as a black-box script, BrowserAgent provides an enterprise-grade control plane that enforces **strict human-in-the-loop (HITL) gates, zero-trust data loss prevention (DLP), cryptographic credential governance, and full-fidelity execution replay**.
 
 Every browser action is governed, audited, observable, and instantly interruptible by human operators.
 
@@ -139,7 +139,7 @@ The **Operations Center** consolidates all governance, safety, and telemetry wor
 
 ### 1. Run with Docker Compose (Recommended)
 
-Clone the repository and spin up the complete production-grade stack (API, Worker, PostgreSQL, Kafka, Redis, MinIO):
+Clone the repository and spin up the stack (API, Worker, PostgreSQL, Kafka, Redis; artifacts on a shared local volume):
 
 ```bash
 # Clone the repository
@@ -151,6 +151,9 @@ cp .env.example .env
 
 # Build and start services
 docker compose up -d --build
+
+# Optional: S3 artifact backend with MinIO
+# docker compose -f docker-compose.yml -f docker-compose.s3.yml up -d --build
 ```
 
 Access the Operations Center at:
@@ -229,13 +232,56 @@ curl -X POST http://localhost:8000/v1/tasks/matrix \
 
 ---
 
+## Use as a Library (`browser_guard`)
+
+The governance layer is also available as an importable Python package, `browser_guard`, that runs with **no Docker, database, Redis or Kafka**. It wraps your own Playwright automation: one `GovernedSession` owns a browser context, installs context-wide guards (domain allowlist on every navigation, DLP mask before first paint, service workers blocked) and sends every action through one gate (control, budget, policy, approval, execute, record), emitting a redacted event log as it happens.
+
+```bash
+pip install -e .                       # core dependencies only: playwright, cryptography
+playwright install chromium firefox webkit
+python examples/governed_session_demo.py   # prints the recorded event log; exit code 0
+```
+
+```python
+import asyncio
+from browser_guard import (ApprovalOutcome, CallbackApprovalGate, GovernedSession, Rule,
+                           RulePolicy, SessionConfig)
+
+async def approve(request, decision, state):
+    return ApprovalOutcome(True, approver="me")
+
+async def main():
+    config = SessionConfig(
+        allow_domains=["example.com"],                       # [] denies all, ["*"] allows all
+        policy=RulePolicy([Rule("pay", "require_approval", kind="click", text_matches=r"(?i)submit|pay")]),
+        approval_gate=CallbackApprovalGate(approve),         # default gate denies
+    )
+    async with GovernedSession.open(config) as gs:
+        await gs.goto("https://example.com/login")
+        await gs.fill("#user", "alice")
+        await gs.fill("#pass", "s3cret", secret=True)        # never recorded
+        await gs.click("button[type=submit]")                # rule -> approval gate
+        obs = await gs.observe()                             # redacted, untrusted=True
+
+asyncio.run(main())
+```
+
+`gs.raw_page()` returns the real Playwright page for anything the action API does not cover; the session then records `raw.accessed` and every later event carries `action_level_governed: false`, while the context-level guards keep applying to browser navigations (not to `page.request` API calls or WebSockets). See [DOCS/ARCHITECTURE.md](DOCS/ARCHITECTURE.md#governed-session-core-browser_guard) and [DOCS/CONFIGURATION.md](DOCS/CONFIGURATION.md#browser_guard-sessionconfig).
+
+> **Status:** Phase 1 (the standalone core) is delivered. The platform worker does **not** run on `browser_guard` yet; that is Phase 2. The core's public API is unstable until then.
+
+---
+
 ## Verification & Testing Suite
 
-BrowserAgent includes a comprehensive automated test suite consisting of **20 modules and 105 tests** covering authentication, cryptographic storage, Kafka flows, Playwright execution, and UI rendering:
+BrowserAgent includes a comprehensive automated test suite consisting of **44 modules and 226 tests** (including 14 `browser_guard` core modules with 121 tests under `tests/core/`) covering authentication, cryptographic storage, Kafka flows, Playwright execution, UI rendering and the governed session core:
 
 ```bash
 # Execute full test suite
 pytest -q
+
+# Core library tests only (real Chromium, Firefox and WebKit against a local site)
+pytest tests/core -q
 
 # Run Python compilation verification
 python -m compileall src tests worker alembic
@@ -281,7 +327,7 @@ For automated GitOps deployment, an ArgoCD application manifest is provided at `
 | **[DOCS/DEVELOPMENT.md](DOCS/DEVELOPMENT.md)** | Local development environment setup, mock backends, and debugging guide |
 | **[DOCS/manual_test.md](DOCS/manual_test.md)** | Step-by-step UI manual testing guide, checklist, and verification scripts |
 | **[DOCS/TEST_REPORT.md](DOCS/TEST_REPORT.md)** | Verified test execution logs, coverage metrics, and platform readiness |
-| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.4.2) and future v1.5 candidate roadmap |
+| **[DOCS/ROADMAP.md](DOCS/ROADMAP.md)** | Release milestones (v1.0 through v1.5.0-alpha.1) and future v1.5 candidate roadmap |
 
 ---
 

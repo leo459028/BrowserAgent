@@ -4,9 +4,43 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "browser-agent-prod"
-version = "1.4.2"
+version = "1.5.0a1"
 description = "Enterprise Browser Agent platform scaffold"
 requires-python = ">=3.12"
+dependencies = [
+    "playwright>=1.49,<2",
+    "cryptography>=42.0,<51",
+]
+
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.20,<2"]
+server = [
+    "fastapi>=0.115,<1",
+    "jinja2>=3.1,<4",
+    "uvicorn[standard]>=0.30,<1",
+    "pydantic>=2.8,<3",
+    "pydantic-settings>=2.4,<3",
+    "PyJWT>=2.8,<3",
+    "sqlalchemy>=2.0,<3",
+    "psycopg[binary]>=3.2,<4",
+    "redis>=5.0,<6",
+    "confluent-kafka>=2.5,<3",
+    "prometheus-client>=0.20,<1",
+    "structlog>=24.2,<25",
+    "tenacity>=8.5,<9",
+    "python-json-logger>=2.0,<3",
+    "orjson>=3.10,<4",
+    "httpx>=0.27,<1",
+    "alembic>=1.13,<2",
+    "boto3>=1.34,<2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["browser_guard*", "browser_agent*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["all_engines: run on chromium, firefox and webkit"]
