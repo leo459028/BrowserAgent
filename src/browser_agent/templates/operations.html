@@ -2060,7 +2060,8 @@
       const countdown = $("action-approval-countdown");
       countdown.textContent = "-";
       if (pending && data.expires_at) {
-        const expiresAt = new Date(data.expires_at).getTime();
+        // expires_at is Unix seconds from the API; accept an ISO string too.
+        const expiresAt = typeof data.expires_at === "number" ? data.expires_at * 1000 : new Date(data.expires_at).getTime();
         const tick = () => {
           const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
           countdown.textContent = left > 0 ? `Expires in ${left}s` : "Expired";

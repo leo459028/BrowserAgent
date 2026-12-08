@@ -168,8 +168,8 @@ def test_replay_includes_step_approval():
 PENDING = {"pending": True, "request_id": "req-1", "step_no": 4, "kind": "click", "target": "#buy-now",
            "original_target": "#buy", "strategy": "text", "confidence": 0.82, "value": None,
            "value_length": None, "url": "https://shop.example/cart", "reason": "purchase button",
-           "rule_id": "purchase", "requested_at": "2026-12-09T00:00:00+00:00",
-           "expires_at": "2099-01-01T00:00:00+00:00"}
+           "rule_id": "purchase", "requested_at": 1796000000.0,
+           "expires_at": 4070908800.0}  # Unix seconds, as the API sends them (2099-01-01)
 
 
 def open_approval_page(p, post_status=200):
@@ -212,6 +212,7 @@ def test_action_approval_panel_fills_and_approves():
         assert page.locator("#btn-deny-action").is_disabled()
         page.evaluate("refreshActionApproval('t1')")
         assert page.locator("#action-approval-kind").inner_text() == "click"
+        assert page.locator("#action-approval-countdown").inner_text().startswith("Expires in ")
         assert page.locator("#action-approval-target").inner_text() == "#buy-now · healed from #buy (text, 0.82)"
         assert page.locator("#action-approval-url").inner_text() == "https://shop.example/cart"
         assert page.evaluate("document.getElementById('action-approval-panel').dataset.requestId") == "req-1"
