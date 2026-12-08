@@ -1,6 +1,57 @@
-# Automated & End-to-End Test Report (v1.5.0)
+# Automated & End-to-End Test Report (v1.5.1)
 
-*Last Updated: 2026-12-08 (v1.5.0: the platform runs on the `browser_guard` core, Phase 2)*
+*Last Updated: 2026-12-09 (v1.5.1: reliability and security hardening)*
+
+---
+
+## v1.5.1 — Reliability and Security Hardening — 2026-12-09
+
+Branch `feat/v1.5.1-hardening`, plan `DOCS/superpowers/plans/2026-12-08-v1.5.1-hardening.md`. Host: Windows 10 Pro, Python 3.11.9, Playwright 1.62.0. All results below were observed on 2026-12-08/09; nothing is projected.
+
+### 1. Host gates (commit `bdf8ad0`)
+
+| Command | Result |
+| :--- | :--- |
+| `TEST_REDIS_URL=redis://localhost:16379/0 TEST_VAULT_ADDR=http://localhost:18200 TEST_VAULT_TOKEN=dev-root-token pytest -q` | `488 passed, 5 warnings in 473.37s (0:07:53)` (warnings: third-party deprecations) |
+| `python -m compileall src tests worker alembic` | exit 0 |
+| `git diff --check 47c5c7d HEAD` | no output |
+
+Without the three env vars, 25 Redis tests and 4 Vault tests are skipped.
+
+### 2. Docker Compose
+
+Started with `ALLOWLIST_DOMAINS=example.com,example.org,api TASK_LOCK_TTL_SECONDS=30 docker compose up -d --build` (Kafka needed `docker compose restart zookeeper kafka api worker` after a stale ZooKeeper session). `GET /readyz` → `ready` (3 allowlisted domains, KMS `local`); OpenAPI `info.version` `1.5.1`.
+
+| Command | Result |
+| :--- | :--- |
+| `docker compose exec -T api pytest -q` at `fcc4d8a` | `3 failed, 480 passed, 4 skipped` — see section 4 |
+| `docker compose exec -T api pytest -q` at `bdf8ad0` | `484 passed, 4 skipped, 2 warnings in 349.42s (0:05:49)` (the 4 skipped are the Vault tests; no Vault env in the container) |
+
+### 3. `/operations` walkthrough (`DOCS/manual_test.md` H1–H6)
+
+| # | Item | Observed |
+| :--- | :--- | :--- |
+| H1 | Worker killed mid-task | Plan `goto` + 10 × `wait 3000`; `docker compose kill worker` at step 2+, then `up -d worker`. **Recover Stuck Tasks** before lock expiry → `Recovered: 0 requeued, 0 dead-lettered, 0 republished`. About 51 s after the kill the worker's sweep requeued it; task `completed` with `reliability.attempt` 2, `recovered_count` 1, `last_recovered_at`; audit `task.recovered` (`lost_run_id`, `steps_failed` 6, `reaper:…`). |
+| H2 | Socket without ticket | From the page console: no ticket → close `4401`, `?ticket=abc` → `4401`; audit `task.live_stream_denied` with `ticket_missing` / `ticket_invalid`; `docker compose logs api` shows `live-stream?ticket=[REDACTED]`; the page's own live view kept streaming (`● LIVE STREAMING`). |
+| H3 | Action approval | `require_approval` + `secret` fill on `http://api:8000/operations`: panel `Step 3 is waiting for approval.`, Kind `fill`, Value `[SECRET]`, countdown `Expires in 290s`. **Approve Action** with note `checked` → `completed`, replay step 3 `approved by approver@example.com — checked`, audit `task.action_approved`. **Deny Action** → `failed`, `ApprovalDenied`, `step_no` 3, step 4 `created`, no DLQ. **Abort** during the wait → `aborted`, `Aborted by operator@example.com`. The secret value is absent from audit rows and step output, present in `metadata.plan` and step `input_data` (documented). |
+| H4 | `select` + `wait_for`, role target | Matrix on Chromium, Firefox, WebKit: each 4/4 steps `completed` (engine confirmed in `guard.session.started`). `timeout_ms: 0` → `422 timeout_ms must be a positive integer`; `select` without value → `422 select requires value`. |
+| H5 | Pause during last step | **Pause & Take Over (HITL)** during the final 15 s wait → after it ended the pill showed `PAUSED (HITL)` with the task still `executing`; **Resume Automation** → `completed`, `human_intervened` true; audit `guard.control.paused`, `guard.control.resumed`, `task.human_intervened`. |
+| H6 | DLP | Badge `DLP: Shielded (36)`, `Masked tasks` 36, `dlp-redacted-count` gone; `GET /v1/ops/dlp/status` has `masked_tasks_count`. Page reload: no console errors (only the video player's blob `206` abort). |
+| R | Regression | `scripts/v14_comprehensive_browser_test.py` and `scripts/comprehensive_browser_test.py` with `BASE_URL=http://127.0.0.1:8000` → both SUCCESS (readiness 1.5.1, 7 alert rules, KMS, queues, approval → completed, PNG/WebM artifacts, Session Vault decrypt + revoke, schedule create + Run Now). **Register built-in skills** OK. Normal → `completed`; Fallback → `completed` (fallback used); SkillHub resolved → `completed`; Blocked domain → `blocked`. DLQ list `200`; Trace Inspector `200` (5 spans). |
+
+### 4. Found and fixed during verification
+
+- Approval countdown showed `Expired` at once: `expires_at` (Unix seconds) was parsed as milliseconds → `73e0edc`, with a UI test using seconds.
+- `docker-compose.yml` hard-coded `ALLOWLIST_DOMAINS` and `TASK_LOCK_TTL_SECONDS`, so the walkthrough's `.env` change had no effect → `${VAR:-default}` in `fcc4d8a`.
+- Container run failures: `test_get_ticket_store_selects_memory_by_default` read the ambient `RELIABILITY_STORE=redis`; `test_last_step_pause.py` / `test_run_ownership.py` failed about 1 run in 3 (`RunSuperseded` at `session.started`). Root cause, test-only: the platform `db` fixture shared one in-memory SQLite connection across threads, so a polling thread's session close rolled back the runner's uncommitted claim. Per-test file database plus `tests/platform/test_db_fixture_isolation.py` → `bdf8ad0`; 6 consecutive runs green afterwards.
+
+### 5. Known limits
+
+- `secret` hides a value in events, audits and the approval panel, not in the stored plan (`metadata.plan`, step `input_data`).
+- A late approval decision landing within milliseconds of the core's approval timeout can get `200` while the step is recorded as timed out.
+- The action in flight when a run loses its lock may still complete on the target site.
+- The page title still reads `Browser Agent v1.4 Operations Center`.
+- `.env.production.example` keeps `APP_VERSION=1.2.0` (constrained by `tests/test_v11_compose_config.py`).
 
 ---
 
